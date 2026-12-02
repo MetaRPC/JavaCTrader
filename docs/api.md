@@ -15,6 +15,7 @@ The messages are in `pro.mrpc.ctrader.api`, generated from `proto/ctrader.proto`
 | `connect(accountId)`, `connect(accountId, grantId)` | opens one account, **which costs money until `disconnect`** |
 | `getId()`, `getConnectionIds()` | the newest connection, and all that are still open |
 | `disconnect()`, `disconnect(connectionId)` | closes a connection, positions stay open |
+| `disconnectAll()` | closes all of them, returns the ids that may still be open |
 | `connectByToken()` | checks the connection, opens no new one |
 | `reconnect()`, `reconnect(force)` | repairs the broker link |
 | `isTrial()` | true without an API key |
@@ -49,6 +50,7 @@ The messages are in `pro.mrpc.ctrader.api`, generated from `proto/ctrader.proto`
 | `order(symbol, side, type, quantity, price, stopLoss, takeProfit, clientRequestId)` | any order |
 | `marketAndWait(symbol, side, quantity)` | market order, its result and its position (`MarketResult`) |
 | `waitForResult(command)`, `waitForResult(operation, clientRequestId, timeout)` | waits for the final state, only asks |
+| `waitForResult(command, connectionId, timeout)` | the same when one request id was used on several connections |
 | `resolveOutcome(lost)`, `resolveOutcome(command)` | asks what became of an unknown trade |
 
 ## CTraderSugar

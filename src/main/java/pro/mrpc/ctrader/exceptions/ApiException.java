@@ -2,11 +2,15 @@ package pro.mrpc.ctrader.exceptions;
 
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import pro.mrpc.ctrader.CloseResult;
+import pro.mrpc.ctrader.api.Command;
 
+import java.io.Serializable;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** The service refused the call, or could not be reached. */
+/** The service refused the call, or could not be reached. It can be sent to another process: every field survives Java serialisation. */
 public class ApiException extends RuntimeException {
 
     private static final long serialVersionUID = 1L;
@@ -16,6 +20,7 @@ public class ApiException extends RuntimeException {
     private final Status.Code statusCode;
     private final String clientRequestId;
     private final String connectionId;
+    private transient List<CloseResult> results = List.of();
 
     public ApiException(String code, String message, Status.Code statusCode, Throwable cause) {
         this(code, message, statusCode, cause, null, null);
@@ -44,9 +49,20 @@ public class ApiException extends RuntimeException {
         return clientRequestId;
     }
 
-    /** The connection the trade was sent on, or the one a Connect without an answer may have opened; null otherwise. */
+    /** The connection the trade was sent on, or the one a failed Connect asked for; null otherwise. It is not part of the message: it is a secret. */
     public String getConnectionId() {
         return connectionId;
+    }
+
+    /** The results so far, when closeAll was stopped. Empty otherwise. */
+    public List<CloseResult> getResults() {
+        return results;
+    }
+
+    /** Attaches the results so far. Used by closeAll. */
+    public ApiException withResults(List<CloseResult> soFar) {
+        this.results = List.copyOf(soFar);
+        return this;
     }
 
     /** True when {@link #getCode()} is a reason of the service, not just the gRPC status name. */
@@ -66,5 +82,44 @@ public class ApiException extends RuntimeException {
         Matcher reason = REASON.matcher(detail);
         return new ApiException(reason.find() ? reason.group(1) : status.getCode().name(), detail.isEmpty() ? status.getCode().name() : detail,
                 status.getCode(), e, clientRequestId, connectionId);
+    }
+
+    /** gRPC's own exceptions cannot be serialised, so the cause travels as text. */
+    protected Object writeReplace() {
+        return new Sent(this);
+    }
+
+    /** The form that travels. */
+    private static final class Sent implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private final boolean unknownTrade;
+        private final String code, message, clientRequestId, connectionId, operation, cause;
+        private final Status.Code statusCode;
+        private final Command lastCommand;
+        private final CloseResult[] results;
+        private final StackTraceElement[] stack;
+
+        Sent(ApiException e) {
+            TradeOutcomeUnknownException trade = e instanceof TradeOutcomeUnknownException t ? t : null;
+            unknownTrade = trade != null;
+            operation = trade == null ? null : trade.getOperation();
+            lastCommand = trade == null ? null : trade.getLastCommand();
+            code = e.code;
+            message = e.getMessage();
+            clientRequestId = e.clientRequestId;
+            connectionId = e.connectionId;
+            statusCode = e.statusCode;
+            cause = e.getCause() == null ? null : e.getCause().toString();
+            results = e.results.toArray(new CloseResult[0]);
+            stack = e.getStackTrace();
+        }
+
+        private Object readResolve() {
+            RuntimeException why = cause == null ? null : new RuntimeException(cause);
+            ApiException e = unknownTrade ? new TradeOutcomeUnknownException(operation, clientRequestId, connectionId, statusCode, message, why, lastCommand)
+                    : new ApiException(code, message, statusCode, why, clientRequestId, connectionId);
+            e.setStackTrace(stack);
+            return e.withResults(List.of(results));
+        }
     }
 }

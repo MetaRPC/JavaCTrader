@@ -5,6 +5,8 @@ import pro.mrpc.ctrader.api.CommandState;
 import pro.mrpc.ctrader.exceptions.ApiException;
 import pro.mrpc.ctrader.exceptions.TradeOutcomeUnknownException;
 
+import java.io.Serializable;
+
 /**
  * What became of one position in closeAll.
  *
@@ -14,7 +16,7 @@ import pro.mrpc.ctrader.exceptions.TradeOutcomeUnknownException;
  * @param error           the error, or null
  * @param attempted       false when closeAll stopped before this position: nothing was sent for it
  */
-public record CloseResult(String positionId, String clientRequestId, Command command, ApiException error, boolean attempted) {
+public record CloseResult(String positionId, String clientRequestId, Command command, ApiException error, boolean attempted) implements Serializable {
 
     /** True when it is not known whether the position was closed. Ask resolveOutcome and check the positions. */
     public boolean isUnknown() {

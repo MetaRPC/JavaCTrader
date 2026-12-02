@@ -55,7 +55,8 @@ class CTraderRulesTest {
         final Deque<Status> connectFailures = new ArrayDeque<>();
         final Deque<Status> positionFailures = new ArrayDeque<>();
         final AtomicInteger failSummary = new AtomicInteger();
-        volatile Runnable onSymbols = () -> { }, onPositions = () -> { }, onSummary = () -> { };
+        volatile Runnable onSymbols = () -> { }, onPositions = () -> { }, onSummary = () -> { }, onTrade = () -> { };
+        final Map<String, Status> disconnectFailures = new HashMap<>();
         volatile PlaceOrderRequest order;
         volatile HistoryRequest history;
         volatile BarsRequest bars;
@@ -64,6 +65,7 @@ class CTraderRulesTest {
 
         private void trade(String operation, String requestId, StreamObserver<Command> o) {
             trades.add(operation + " " + accountOf.getOrDefault(header(ID), "none") + " " + requestId);
+            onTrade.run();
             Object next = tradeAnswers.isEmpty() ? Command.newBuilder().setState(CommandState.COMPLETED) : tradeAnswers.poll();
             if (next instanceof Status s) {
                 o.onError(s.asRuntimeException());
@@ -93,7 +95,9 @@ class CTraderRulesTest {
                         @Override
                         public void disconnect(Empty r, StreamObserver<Empty> o) {
                             disconnects.add(header(ID));
-                            if (accountOf.remove(header(ID)) == null) {
+                            if (disconnectFailures.containsKey(header(ID))) {
+                                o.onError(disconnectFailures.get(header(ID)).asRuntimeException());
+                            } else if (accountOf.remove(header(ID)) == null) {
                                 o.onError(Status.NOT_FOUND.withDescription("TERMINAL_INSTANCE_NOT_FOUND: gone").asRuntimeException());
                             } else {
                                 answer(o, Empty.getDefaultInstance());
@@ -179,6 +183,7 @@ class CTraderRulesTest {
     }
 
     private final Script script = new Script();
+    private String serverName;
     private Server server;
     private CTraderAccount account;
     private CTraderService service;
@@ -187,6 +192,7 @@ class CTraderRulesTest {
     @BeforeEach
     void start() throws Exception {
         String name = InProcessServerBuilder.generateName();
+        serverName = name;
         server = script.start(name);
         account = open(name, "key-1");
         service = new CTraderService(account);
@@ -195,6 +201,10 @@ class CTraderRulesTest {
         sugar = new CTraderSugar(service);
         script.symbols.put("A", List.of(symbol("12", "EURUSD"), symbol("16", "Dup"), symbol("17", "DUP"), symbol("99", "12")));
         script.symbols.put("B", List.of(symbol("41", "EURUSD"), symbol("12", "XAUUSD")));
+    }
+
+    private CTraderAccount openWithId(String id) {
+        return new CTraderAccount("key-1", null, id, CTraderAccount.configure(InProcessChannelBuilder.forName(serverName)).build());
     }
 
     private static CTraderAccount open(String server, String key) {
@@ -336,7 +346,7 @@ class CTraderRulesTest {
     }
 
     @Test
-    void aLostConnectIsNotMixedUpWithAnotherAccountAndARefusedOneIsForgotten() {
+    void aLostConnectIsNotMixedUpWithAnotherAccount() {
         script.connectFailures.add(Status.UNAVAILABLE);
         assertThrows(ApiException.class, () -> account.connect("A", "g"));
         account.connect("B", "g");
@@ -344,7 +354,7 @@ class CTraderRulesTest {
         script.connectFailures.add(Status.PERMISSION_DENIED.withDescription("INSUFFICIENT_FUNDS: top up"));
         ApiException e = assertThrows(ApiException.class, () -> account.connect("A", "g"));
         assertEquals("INSUFFICIENT_FUNDS", e.getCode());
-        assertEquals(List.of(account.getId()), account.getConnectionIds());
+        assertEquals(List.of(script.connects.get(0), account.getId()), account.getConnectionIds(), "the lost one may still be open");
     }
 
     @Test
@@ -448,7 +458,7 @@ class CTraderRulesTest {
         script.tradeAnswers.add(Status.UNAVAILABLE);
         TradeOutcomeUnknownException e = lost(() -> sugar.buyMarket("EURUSD", d("1")));
         assertEquals(first, e.getConnectionId());
-        assertTrue(e.getMessage().contains(first) && e.getMessage().contains(e.getClientRequestId()), e.getMessage());
+        assertTrue(!e.getMessage().contains(first) && e.getMessage().contains(e.getClientRequestId()), e.getMessage());
         account.connect("A", "g");
         script.accountOf.put(account.getId(), "A again");
         script.commandAnswers.add(state(CommandState.COMPLETED));
@@ -662,7 +672,505 @@ class CTraderRulesTest {
         assertThrows(IllegalArgumentException.class, () -> service.bars("EURUSD", "H1", now, now - day));
     }
 
+    // ---------------------------------------------------------------- version 3: money
+
+    @Test
+    void aReusedIdDoesNotKeepTheOldSymbols() throws Exception {
+        String mine = "11111111-2222-3333-4444-555555555555";
+        try (CTraderAccount a = openWithId(mine)) {
+            CTraderService s = new CTraderService(a);
+            a.connect("A", "g");
+            assertEquals("12", s.symbol("EURUSD").getId());
+            a.disconnect();
+            a.connect("B", "g");
+            s.order("EURUSD", "buy", d("1"));
+            assertEquals("41", script.order.getSymbolId());
+            assertEquals(List.of("A", "B"), script.symbolReads);
+            script.symbols.put("B", List.of(symbol("42", "EURUSD")));
+            a.connect("B", "g"); // a new Connect, the same account: the list is read again
+            assertEquals("42", s.symbol("EURUSD").getId());
+        }
+    }
+
+    @Test
+    void aHelperDoesNotGoOnOnAReusedId() throws Exception {
+        try (CTraderAccount a = openWithId("11111111-2222-3333-4444-555555555555")) {
+            CTraderService s = new CTraderService(a);
+            script.positions.add(List.of(position("p1", "12", "buy", "1"), position("p2", "12", "buy", "1")));
+            Runnable swap = () -> {
+                script.onSymbols = script.onPositions = () -> { };
+                a.disconnect();
+                a.connect("B", "g");
+            };
+            a.connect("A", "g");
+            script.onSymbols = swap;
+            assertEquals("CONNECTION_CHANGED", assertThrows(ApiException.class, () -> s.order("EURUSD", "buy", d("1"))).getCode());
+            a.disconnect();
+            a.connect("A", "g");
+            script.onPositions = swap;
+            assertEquals("CONNECTION_CHANGED", assertThrows(ApiException.class, () -> new CTraderSugar(s).close("p1")).getCode());
+            a.disconnect();
+            a.connect("A", "g");
+            script.onPositions = swap;
+            for (CloseResult r : new CTraderSugar(s).closeAll()) {
+                assertEquals("CONNECTION_CHANGED", r.error().getCode());
+                assertFalse(r.attempted());
+            }
+            assertEquals(0, script.trades.size());
+        }
+    }
+
+    @Test
+    void aStreamEndsWhenItsConnectionIsGone() throws Exception {
+        try (CTraderAccount a = openWithId("11111111-2222-3333-4444-555555555555")) {
+            script.stream = o -> {
+                o.onNext(event());
+                o.onCompleted();
+                return true;
+            };
+            a.connect("A", "g");
+            try (EventStream events = a.onAccount()) {
+                events.next();
+                a.connect("A", "g"); // the same account again: the stream may go on
+                events.next();
+                a.disconnect();
+                a.connect("B", "g");
+                assertEquals("CONNECTION_CHANGED", assertThrows(ApiException.class, () -> {
+                    while (events.hasNext()) {
+                        events.next();
+                    }
+                }).getCode());
+            }
+            assertEquals(2, script.subscriptions.get());
+        }
+    }
+
+    @Test
+    void oneRequestIdOnTwoConnectionsIsNeverMixedUp() {
+        account.connect("A", "g");
+        String first = account.getId();
+        script.tradeAnswers.add(state(CommandState.SUBMITTED));
+        Command onA = service.order("EURUSD", "buy", "market", d("1"), null, null, null, "signal-0001");
+        account.connect("B", "g");
+        script.tradeAnswers.add(state(CommandState.SUBMITTED));
+        Command onB = service.order("EURUSD", "buy", "market", d("1"), null, null, null, "signal-0001");
+        script.commandAnswers.add(state(CommandState.COMPLETED));
+        service.waitForResult(onA);
+        service.waitForResult(onB);
+        service.waitForResult(onA, first, Duration.ofSeconds(1));
+        assertEquals(List.of("A", "B", "A"), script.asked.stream().map(s -> s.substring(0, 1)).toList());
+        Command copy = onA.toBuilder().build();
+        for (org.junit.jupiter.api.function.Executable guess : List.<org.junit.jupiter.api.function.Executable>of(() -> service.waitForResult(copy),
+                () -> service.resolveOutcome(copy), () -> service.waitForResult("OrderSend", "signal-0001", Duration.ofSeconds(1)))) {
+            ApiException e = assertThrows(ApiException.class, guess);
+            assertEquals("AMBIGUOUS_REQUEST_ID", e.getCode());
+            assertEquals("signal-0001", e.getClientRequestId());
+        }
+        assertEquals(3, script.asked.size());
+        assertEquals(CommandState.COMPLETED, service.waitForResult("OrderSend", "signal-0001", first, Duration.ofSeconds(1)).getState());
+    }
+
+    @Test
+    void nothingIsSentOnAnInterruptedThread() {
+        account.connect("A", "g");
+        service.symbol("EURUSD");
+        script.positions.add(List.of(position("p1", "12", "buy", "1")));
+        Thread.currentThread().interrupt();
+        ApiException e = assertThrows(ApiException.class, () -> sugar.buyMarket("EURUSD", d("1")));
+        assertEquals("CANCELLED", e.getCode());
+        assertFalse(e instanceof TradeOutcomeUnknownException);
+        assertThrows(ApiException.class, () -> account.connect("B", "g"));
+        assertThrows(ApiException.class, () -> account.authenticate(AuthenticationRequest.getDefaultInstance()));
+        assertTrue(Thread.interrupted());
+        assertEquals(0, script.trades.size());
+        assertEquals(1, script.connects.size());
+    }
+
+    /** Interrupts this thread a moment after the trade has reached the service. */
+    private void interruptSoon(int trades) {
+        Thread me = Thread.currentThread();
+        new Thread(() -> {
+            while (script.trades.size() < trades) {
+                CTraderAccount.pause(5);
+            }
+            CTraderAccount.pause(150);
+            me.interrupt();
+        }).start();
+    }
+
+    @Test
+    void stoppingAWaitIsNotSwallowed() {
+        account.connect("A", "g");
+        script.tradeAnswers.add(state(CommandState.SUBMITTED));
+        script.commandAnswers.add(state(CommandState.DISPATCHING));
+        Command c = sugar.buyMarket("EURUSD", d("1"));
+        interruptSoon(1);
+        TradeOutcomeUnknownException e = lost(() -> service.waitForResult(c));
+        assertTrue(Thread.interrupted());
+        assertEquals(c.getClientRequestId(), e.getClientRequestId());
+        assertEquals(account.getId(), e.getConnectionId());
+        assertEquals(CommandState.DISPATCHING, e.getLastCommand().getState());
+        interruptSoon(1);
+        assertEquals("other-run-1", lost(() -> service.waitForResult("OrderSend", "other-run-1", Duration.ofSeconds(30))).getClientRequestId());
+        assertTrue(Thread.interrupted());
+        assertEquals(1, script.trades.size());
+    }
+
+    @Test
+    void stoppingBuyMarketAndWaitKeepsTheRequestId() {
+        account.connect("A", "g");
+        script.tradeAnswers.add(state(CommandState.SUBMITTED));
+        script.commandAnswers.add(state(CommandState.SUBMITTED));
+        interruptSoon(1);
+        TradeOutcomeUnknownException waiting = lost(() -> sugar.buyMarketAndWait("EURUSD", d("1")));
+        assertTrue(Thread.interrupted());
+        assertTrue(script.trades.get(0).endsWith(waiting.getClientRequestId()));
+        service.positionWait = Duration.ofSeconds(20);
+        interruptSoon(2);
+        TradeOutcomeUnknownException searching = lost(() -> sugar.buyMarketAndWait("EURUSD", d("1")));
+        assertTrue(Thread.interrupted());
+        assertTrue(script.trades.get(1).endsWith(searching.getClientRequestId()));
+        assertEquals(CommandState.COMPLETED, searching.getLastCommand().getState());
+        assertEquals(2, script.trades.size());
+    }
+
+    @Test
+    void closingTheAccountDuringAHelperKeepsTheRequestId() {
+        account.connect("A", "g");
+        script.tradeAnswers.add(state(CommandState.SUBMITTED));
+        script.commandAnswers.add(state(CommandState.SUBMITTED));
+        new Thread(() -> {
+            while (script.asked.isEmpty()) {
+                CTraderAccount.pause(5);
+            }
+            account.close();
+        }).start();
+        TradeOutcomeUnknownException e = lost(() -> sugar.buyMarketAndWait("EURUSD", d("1")));
+        assertTrue(script.trades.get(0).endsWith(e.getClientRequestId()));
+    }
+
+    @Test
+    void anErrorInsideTheSdkAfterTheTradeKeepsTheRequestId() {
+        account.connect("A", "g");
+        script.positions.add(List.of());
+        script.positions.add(List.of(position("p1", "12", "buy", "not a number")));
+        TradeOutcomeUnknownException e = lost(() -> sugar.buyMarketAndWait("EURUSD", d("1")));
+        assertTrue(script.trades.get(0).endsWith(e.getClientRequestId()));
+        assertEquals(CommandState.COMPLETED, e.getLastCommand().getState());
+        // The same for a refusal of a read after the trade
+        script.positions.clear();
+        script.tradeAnswers.add(state(CommandState.SUBMITTED));
+        script.commandAnswers.add(Status.UNAUTHENTICATED.withDescription("API_KEY_INVALID: no"));
+        assertEquals(CommandState.SUBMITTED, lost(() -> sugar.buyMarketAndWait("EURUSD", d("1"))).getLastCommand().getState());
+    }
+
+    @Test
+    void stoppingCloseAllIsNotSwallowedAndKeepsTheResults() {
+        account.connect("A", "g");
+        script.positions.add(List.of(position("p1", "12", "buy", "1"), position("p2", "12", "buy", "1"), position("p3", "12", "buy", "1")));
+        Thread me = Thread.currentThread();
+        script.onTrade = () -> {
+            if (script.trades.size() == 2) {
+                me.interrupt();
+                CTraderAccount.pause(300);
+            }
+        };
+        ApiException e = assertThrows(ApiException.class, () -> {
+            while (true) { // a bot
+                sugar.closeAll();
+                sugar.buyMarket("EURUSD", d("1"));
+            }
+        });
+        assertTrue(Thread.interrupted());
+        assertTrue(e instanceof TradeOutcomeUnknownException);
+        assertEquals(List.of("p1", "p2", "p3"), e.getResults().stream().map(CloseResult::positionId).toList());
+        assertEquals(CommandState.COMPLETED, e.getResults().get(0).command().getState());
+        assertTrue(e.getResults().get(1).isUnknown());
+        assertFalse(e.getResults().get(2).attempted());
+        assertEquals(2, script.trades.size());
+        // Stopped between two closes
+        script.onTrade = () -> { };
+        script.onPositions = me::interrupt;
+        ApiException between = assertThrows(ApiException.class, () -> sugar.closeAll());
+        assertTrue(Thread.interrupted());
+        assertEquals("CANCELLED", between.getCode());
+        assertEquals(2, script.trades.size());
+    }
+
+    @Test
+    void exceptionsSurviveSerialisation() throws Exception {
+        account.connect("A", "g");
+        script.tradeAnswers.add(Status.UNAVAILABLE);
+        TradeOutcomeUnknownException lost = lost(() -> sugar.buyMarket("EURUSD", d("1")));
+        lost.withResults(List.of(new CloseResult("p1", "r1", Command.newBuilder().setPositionId("p1").build(), lost(() -> {
+            script.tradeAnswers.add(Status.UNAVAILABLE);
+            sugar.buyMarket("EURUSD", d("1"));
+        }), true)));
+        TradeOutcomeUnknownException copy = copy(lost);
+        assertEquals(lost.getOperation(), copy.getOperation());
+        assertEquals(lost.getClientRequestId(), copy.getClientRequestId());
+        assertEquals(lost.getConnectionId(), copy.getConnectionId());
+        assertEquals(lost.getCode(), copy.getCode());
+        assertEquals(lost.getStatusCode(), copy.getStatusCode());
+        assertEquals(lost.getMessage(), copy.getMessage());
+        assertTrue(copy.getCause().getMessage().contains("UNAVAILABLE"));
+        assertEquals("p1", copy.getResults().get(0).command().getPositionId());
+        assertEquals(lost.getResults().get(0).error().getClientRequestId(), copy.getResults().get(0).error().getClientRequestId());
+        Command last = Command.newBuilder().setPositionId("p9").build();
+        assertEquals(last, copy(new TradeOutcomeUnknownException("OrderSend", "r", "c", "stopped", null, last)).getLastCommand());
+        ApiException plain = copy(assertThrows(ApiException.class, () -> service.symbol("NOPE")));
+        assertEquals("SYMBOL_NOT_FOUND", plain.getCode());
+        assertFalse(plain instanceof TradeOutcomeUnknownException);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T copy(T value) throws Exception {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (java.io.ObjectOutputStream out = new java.io.ObjectOutputStream(bytes)) {
+            out.writeObject(value);
+        }
+        try (java.io.ObjectInputStream in = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray()))) {
+            return (T) in.readObject();
+        }
+    }
+
+    /** Before and after are "side quantity"; the request is a buy of 1000. */
+    @ParameterizedTest
+    @CsvSource({"buy 5000,buy 6000,true,1000", "sell 600,buy 400,true,", "sell 3000,sell 2000,true,", "none,buy 1000,false,1000", "none,buy 400,false,400"})
+    void onANettingAccountTheOlderUnitsAreNotCounted(String before, String after, boolean existed, String opened) {
+        account.connect("A", "g");
+        for (boolean withId : new boolean[] {true, false}) {
+            script.positions.clear();
+            script.positions.add(before.equals("none") ? List.of() : List.of(position("p1", "12", before.split(" ")[0], before.split(" ")[1])));
+            script.positions.add(List.of(position("p1", "12", after.split(" ")[0], after.split(" ")[1])));
+            script.tradeAnswers.add(state(CommandState.COMPLETED).setPositionId(withId ? "p1" : ""));
+            MarketResult r = sugar.buyMarketAndWait("EURUSD", d("1000"));
+            assertEquals("p1", r.position().getId());
+            assertEquals(existed, r.existedBefore());
+            assertEquals(!existed, r.isNew());
+            assertEquals(opened == null ? null : d(opened), r.opened());
+        }
+    }
+
+    // ---------------------------------------------------------------- version 3: billing
+
+    @Test
+    void aRefusalAfterALostConnectForgetsNothing() {
+        script.connectFailures.add(Status.UNAVAILABLE);
+        assertThrows(ApiException.class, () -> account.connect("A", "g"));
+        String tried = script.connects.get(0);
+        for (String why : List.of("AUTHORITY_BUSY: wait", "INSUFFICIENT_FUNDS: top up")) {
+            script.connectFailures.add(Status.RESOURCE_EXHAUSTED.withDescription(why));
+            ApiException e = assertThrows(ApiException.class, () -> account.connect("A", "g"));
+            assertEquals(tried, e.getConnectionId());
+            assertEquals(List.of(tried), account.getConnectionIds());
+        }
+        account.connect("A", "g");
+        assertEquals(Collections.nCopies(4, tried), script.connects);
+        assertEquals(List.of(tried), account.getConnectionIds());
+        assertEquals(List.of(), account.disconnectAll());
+        assertEquals(0, script.accountOf.size());
+    }
+
+    @Test
+    void aRefusedIdThatIsTakenIsNotTriedForEver() {
+        script.connectFailures.add(Status.UNAVAILABLE);
+        assertThrows(ApiException.class, () -> account.connect("A", "g"));
+        script.connectFailures.add(Status.ALREADY_EXISTS.withDescription("CONNECTION_ID_IN_USE: no"));
+        assertThrows(ApiException.class, () -> account.connect("A", "g"));
+        account.connect("A", "g");
+        assertNotEquals(script.connects.get(0), script.connects.get(2));
+        assertTrue(account.getConnectionIds().contains(script.connects.get(0)), "it may still be open");
+    }
+
+    @Test
+    void aRefusedConnectKeepsAnEarlierGoodConnectionWithTheSameId() throws Exception {
+        String mine = "11111111-2222-3333-4444-555555555555";
+        try (CTraderAccount a = openWithId(mine)) {
+            a.connect("A", "g");
+            script.connectFailures.add(Status.ALREADY_EXISTS.withDescription("CONNECTION_ID_IN_USE: other account"));
+            assertEquals(mine, assertThrows(ApiException.class, () -> a.connect("B", "g")).getConnectionId());
+            assertEquals(List.of(mine), a.getConnectionIds());
+            assertEquals("A", a.accountSummary().getAccountId(), "the first one goes on");
+            assertEquals(List.of(), a.disconnectAll());
+            assertEquals(List.of(mine), script.disconnects);
+        }
+        try (CTraderAccount b = openWithId(mine)) {
+            script.connectFailures.add(Status.PERMISSION_DENIED.withDescription("INSUFFICIENT_FUNDS: top up"));
+            assertThrows(ApiException.class, () -> b.connect("A", "g"));
+            assertEquals(List.of(), b.getConnectionIds(), "this call created it, and it was refused");
+        }
+    }
+
+    @Test
+    void disconnectAllGoesOnAndReportsWhatFailed() {
+        account.connect("A", "g");
+        String gone = account.getId();
+        account.connect("B", "g");
+        String failing = account.getId();
+        account.connect("A", "g");
+        String good = account.getId();
+        script.accountOf.remove(gone);
+        script.disconnectFailures.put(failing, Status.UNAVAILABLE);
+        assertEquals(List.of(failing), account.disconnectAll());
+        assertEquals(List.of(gone, failing, good), script.disconnects);
+        assertEquals(List.of(failing), account.getConnectionIds());
+        script.disconnectFailures.clear();
+        assertEquals(List.of(), account.disconnectAll());
+    }
+
+    @Test
+    void disconnectWorksOnAnInterruptedThreadAndInACancelledContext() {
+        account.connect("A", "g");
+        Thread.currentThread().interrupt();
+        account.disconnect();
+        assertTrue(Thread.interrupted(), "the interrupt stays visible");
+        account.connect("A", "g");
+        account.connect("B", "g");
+        io.grpc.Context.CancellableContext cancelled = io.grpc.Context.current().withCancellation();
+        cancelled.cancel(null);
+        Thread.currentThread().interrupt();
+        cancelled.run(() -> assertEquals(List.of(), account.disconnectAll()));
+        assertTrue(Thread.interrupted());
+        assertEquals(0, script.accountOf.size());
+    }
+
+    // ---------------------------------------------------------------- version 3: other
+
+    @Test
+    void printingShowsNoSecrets() {
+        String mine = "11111111-2222-3333-4444-555555555555";
+        try (CTraderAccount a = new CTraderAccount("secret-key", "http://127.0.0.1:1", mine)) {
+            CTraderService s = new CTraderService(a);
+            a.setCallTimeout(Duration.ofMillis(300));
+            TradeOutcomeUnknownException e = lost(() -> a.positionClose(ClosePositionRequest.newBuilder().setPositionId("p1").build()));
+            ApiException read = assertThrows(ApiException.class, a::accountSummary);
+            java.io.StringWriter trace = new java.io.StringWriter();
+            e.printStackTrace(new java.io.PrintWriter(trace));
+            read.printStackTrace(new java.io.PrintWriter(trace));
+            try (EventStream stream = a.onTrade()) {
+                for (Object o : List.of(a, s, new CTraderSugar(s), stream, e, read, trace, a.link(), new CloseResult("p1", "r1", null, e, true))) {
+                    assertFalse(o.toString().contains("secret-key") || o.toString().contains(mine), o.getClass() + " " + o);
+                }
+            }
+            assertTrue(a.toString().contains("11111111..."), a.toString());
+        }
+    }
+
+    @Test
+    void timesAreChecked() {
+        for (Duration bad : new Duration[] {null, Duration.ZERO, Duration.ofNanos(1), Duration.ofSeconds(-1), Duration.ofHours(2), java.time.temporal.ChronoUnit.FOREVER.getDuration()}) {
+            assertThrows(IllegalArgumentException.class, () -> account.setCallTimeout(bad), "call " + bad);
+        }
+        Command c = Command.newBuilder().setState(CommandState.SUBMITTED).setOperation("OrderSend").setClientRequestId("request-1").build();
+        account.connect("A", "g");
+        for (Duration bad : new Duration[] {null, Duration.ofSeconds(-1), Duration.ofDays(2), java.time.temporal.ChronoUnit.FOREVER.getDuration()}) {
+            assertThrows(IllegalArgumentException.class, () -> service.waitForResult(c, bad), "wait " + bad);
+            assertThrows(IllegalArgumentException.class, () -> service.waitForResult("OrderSend", "request-1", bad));
+            assertThrows(IllegalArgumentException.class, () -> service.marketAndWait("EURUSD", "buy", d("1"), bad));
+            assertThrows(IllegalArgumentException.class, () -> account.completeBrowserSignIn(new CTraderSignIn("", "s"), bad));
+        }
+        assertEquals(0, script.trades.size());
+        script.commandAnswers.add(state(CommandState.SUBMITTED));
+        assertEquals(CommandState.SUBMITTED, service.waitForResult(c, Duration.ZERO).getState());
+    }
+
     // ---------------------------------------------------------------- streams
+
+    private static final EventStream.Owner QUIET = new EventStream.Owner() {
+        @Override
+        public boolean closed() {
+            return false;
+        }
+
+        @Override
+        public Duration silence() {
+            return Duration.ofMinutes(1);
+        }
+
+        @Override
+        public void subscribingAgain(ApiException reason) {
+            fail("subscribed again");
+        }
+    };
+
+    @Test
+    void stoppingAFastStreamNeverThrowsIntoTheLoop() throws Exception {
+        for (int round = 0; round < 300; round++) {
+            StreamObserver<StreamEvent>[] source = observers();
+            EventStream events = new EventStream("test", o -> source[0] = o, QUIET);
+            boolean interrupt = round % 2 == 0;
+            java.util.concurrent.FutureTask<Boolean> loop = new java.util.concurrent.FutureTask<>(() -> {
+                for (StreamEvent e : events) {
+                    assertNotNull(e);
+                }
+                return Thread.interrupted();
+            });
+            Thread reader = new Thread(loop);
+            reader.start();
+            while (source[0] == null) {
+                Thread.onSpinWait();
+            }
+            for (int i = 0; i < 200; i++) {
+                source[0].onNext(StreamEvent.newBuilder().setQuote(Quote.newBuilder().setSymbolId("s" + i)).build());
+                if (i == 100) {
+                    if (interrupt) {
+                        reader.interrupt();
+                    } else {
+                        events.close();
+                    }
+                }
+            }
+            assertEquals(interrupt, loop.get(10, TimeUnit.SECONDS), "the interrupt stays visible");
+        }
+    }
+
+    @Test
+    void anEventThatWasFoundIsDeliveredAlsoAfterAClose() {
+        StreamObserver<StreamEvent>[] source = observers();
+        EventStream events = new EventStream("test", o -> {
+            source[0] = o;
+            o.onNext(event());
+        }, QUIET);
+        assertTrue(events.hasNext());
+        events.close();
+        assertEquals(1, events.next().getSequence());
+        assertFalse(events.hasNext());
+        assertThrows(java.util.NoSuchElementException.class, events::next);
+    }
+
+    @Test
+    void aSlowLoopGetsTheNewestOfEachThing() {
+        StreamObserver<StreamEvent>[] source = observers();
+        try (EventStream events = new EventStream("test", o -> {
+            source[0] = o;
+            o.onNext(quote("12", "1", 1));
+        }, QUIET)) {
+            assertEquals("1", events.next().getQuote().getBid().getValue());
+            for (int i = 2; i <= 100; i++) {
+                source[0].onNext(quote("12", "" + i, i));
+                source[0].onNext(quote("13", "x" + i, i));
+                source[0].onNext(StreamEvent.newBuilder().setSequence(i).setSnapshot(Snapshot.newBuilder().addPositions(position("p" + i, "12", "buy", "1"))).build());
+                source[0].onNext(StreamEvent.newBuilder().setSequence(i).setAccount(AccountSummaryReply.newBuilder().setAccountNumber("" + i)).build());
+                source[0].onNext(StreamEvent.newBuilder().setSequence(i).setKind("heartbeat").build());
+            }
+            assertEquals("100", events.next().getQuote().getBid().getValue());
+            assertEquals("x100", events.next().getQuote().getBid().getValue());
+            assertEquals("p100", events.next().getSnapshot().getPositions(0).getId(), "a heartbeat does not replace a list");
+            assertEquals("100", events.next().getAccount().getAccountNumber());
+            assertEquals("heartbeat", events.next().getKind());
+            assertEquals(5 * 98, events.getSkipped());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static StreamObserver<StreamEvent>[] observers() {
+        return new StreamObserver[1];
+    }
+
+    private static StreamEvent quote(String symbol, String bid, int sequence) {
+        return StreamEvent.newBuilder().setSequence(sequence).setQuote(Quote.newBuilder().setSymbolId(symbol).setBid(DecimalValue.newBuilder().setValue(bid))).build();
+    }
 
     private static StreamEvent event() {
         return StreamEvent.newBuilder().setSequence(1).build();
@@ -778,33 +1286,10 @@ class CTraderRulesTest {
         assertFalse(waiting.hasNext());
         // Closed, and at the same moment an error that would end it loudly
         EventStream[] closed = new EventStream[1];
-        closed[0] = new EventStream(() -> new java.util.Iterator<>() {
-            @Override
-            public boolean hasNext() {
-                closed[0].close();
-                throw Status.PERMISSION_DENIED.withDescription("INSUFFICIENT_FUNDS: top up").asRuntimeException();
-            }
-
-            @Override
-            public StreamEvent next() {
-                throw new IllegalStateException();
-            }
-        }, new EventStream.Owner() {
-            @Override
-            public boolean closed() {
-                return false;
-            }
-
-            @Override
-            public Duration silence() {
-                return Duration.ofMinutes(1);
-            }
-
-            @Override
-            public void subscribingAgain(ApiException reason) {
-                fail("subscribed again after close");
-            }
-        });
+        closed[0] = new EventStream("test", observer -> {
+            closed[0].close();
+            observer.onError(Status.PERMISSION_DENIED.withDescription("INSUFFICIENT_FUNDS: top up").asRuntimeException());
+        }, QUIET);
         assertFalse(closed[0].hasNext());
     }
 }

@@ -1,6 +1,7 @@
 package examples.services;
 
 import examples.SignIn;
+import examples.Stop;
 import pro.mrpc.ctrader.EventStream;
 import pro.mrpc.ctrader.CTraderAccount;
 import pro.mrpc.ctrader.CTraderService;
@@ -8,7 +9,7 @@ import pro.mrpc.ctrader.api.StreamEvent;
 
 import java.util.List;
 
-/** Twenty live quotes. */
+/** Twenty live quotes, or less when you press Ctrl+C. */
 public final class StreamingExample {
 
     private StreamingExample() {
@@ -16,7 +17,7 @@ public final class StreamingExample {
 
     public static void run(String apiKey) {
         try (CTraderAccount account = SignIn.account(apiKey)) {
-            try {
+            Stop.guard(account, () -> {
                 if (!SignIn.connect(account)) {
                     return;
                 }
@@ -33,9 +34,7 @@ public final class StreamingExample {
                         }
                     }
                 }
-            } finally {
-                SignIn.disconnect(account);
-            }
+            });
         }
     }
 }

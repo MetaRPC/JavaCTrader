@@ -1,6 +1,7 @@
 package examples.lowlevel;
 
 import examples.SignIn;
+import examples.Stop;
 import pro.mrpc.ctrader.CTraderAccount;
 import pro.mrpc.ctrader.api.Bar;
 import pro.mrpc.ctrader.api.BarsRequest;
@@ -20,14 +21,11 @@ public final class LowLevelExample {
 
     public static void run(String apiKey) {
         try (CTraderAccount account = SignIn.account(apiKey)) {
-            try {
-                if (!SignIn.connect(account)) {
-                    return;
+            Stop.guard(account, () -> {
+                if (SignIn.connect(account)) {
+                    show(account);
                 }
-                show(account);
-            } finally {
-                SignIn.disconnect(account);
-            }
+            });
         }
     }
 

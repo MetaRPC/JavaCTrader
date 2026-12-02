@@ -818,6 +818,32 @@ class CTraderTest {
     }
 
     @Test
+    void aStalledAnswerDoesNotHangTheSignIn() throws Exception {
+        try (java.net.ServerSocket stalled = new java.net.ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            Thread server = new Thread(() -> {
+                try {
+                    while (true) {
+                        java.net.Socket s = stalled.accept();
+                        s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".getBytes(StandardCharsets.US_ASCII));
+                        s.getOutputStream().flush();
+                    }
+                } catch (java.io.IOException e) {
+                    // closed
+                }
+            });
+            server.setDaemon(true);
+            server.start();
+            account.restBase = "http://127.0.0.1:" + stalled.getLocalPort();
+            account.setCallTimeout(Duration.ofMillis(500));
+            account.signInPoll = Duration.ofMillis(5);
+            long start = System.nanoTime();
+            assertEquals("DEADLINE_EXCEEDED", assertThrows(ApiException.class, account::beginBrowserSignIn).getCode());
+            assertEquals("DEADLINE_EXCEEDED", assertThrows(ApiException.class, () -> account.completeBrowserSignIn(new CTraderSignIn("", "s"), Duration.ofSeconds(2))).getCode());
+            assertTrue(System.nanoTime() - start < 8_000_000_000L);
+        }
+    }
+
+    @Test
     void aRefusedBrowserSignInKeepsTheReason() throws Exception {
         try (Rest rest = new Rest(400, "{\"error\":{\"reason\":\"OAUTH_ACCESS_DENIED\",\"message\":\"no\"}}", 200, "<html>", 200, "{\"accounts\":[]}",
                 422, "{\"error\":{\"reason\":\"OAUTH_PENDING\",\"message\":\"wait\"}}", 302, "", 307, "", 200, "{\"authorizeUrl\":\"http://plain\",\"state\":\"s\"}")) {

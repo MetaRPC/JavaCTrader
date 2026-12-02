@@ -7,6 +7,7 @@ import pro.mrpc.ctrader.api.ModifyPositionRequest;
 import pro.mrpc.ctrader.api.Position;
 import pro.mrpc.ctrader.api.ProtectionChange;
 import pro.mrpc.ctrader.exceptions.ApiException;
+import pro.mrpc.ctrader.exceptions.TradeOutcomeUnknownException;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -26,6 +27,12 @@ public final class CTraderSugar {
 
     public CTraderSugar(CTraderAccount account) {
         this(new CTraderService(account));
+    }
+
+    /** Without the key and the connection. */
+    @Override
+    public String toString() {
+        return "CTraderSugar[" + service + "]";
     }
 
     /** The service below. */
@@ -135,7 +142,7 @@ public final class CTraderSugar {
     /** Closes a whole position: reads the open positions and sends this one's own quantity. Throws POSITION_NOT_FOUND when it is not open. */
     public Command close(String positionId) {
         CTraderAccount.needId(positionId, "position");
-        String connectionId = service.getAccount().getId();
+        Link connectionId = service.getAccount().link();
         for (Position p : service.positions(null, connectionId)) {
             if (p.getId().equals(positionId)) {
                 return closeWhole(p, "", connectionId);
@@ -154,7 +161,7 @@ public final class CTraderSugar {
         return service.getAccount().positionClose(ClosePositionRequest.newBuilder().setPositionId(positionId).setQuantity(dec(units)).build());
     }
 
-    private Command closeWhole(Position p, String requestId, String connectionId) {
+    private Command closeWhole(Position p, String requestId, Link connectionId) {
         needQuantity(p);
         return service.getAccount().positionClose(ClosePositionRequest.newBuilder().setClientRequestId(requestId).setPositionId(p.getId())
                 .setQuantity(p.getQuantity()).build(), connectionId);
@@ -172,24 +179,37 @@ public final class CTraderSugar {
     }
 
     /**
-     * Closes every open position (of one symbol when given), one after another, and returns one result per position. It throws only when the
-     * positions cannot be read, before anything is sent. It goes on after a refusal and stops after an unknown outcome; the positions after
+     * Closes every open position (of one symbol when given), one after another, and returns one result per position. It throws when the
+     * positions cannot be read, before anything is sent, and when you stop it (interrupt the thread, close the account): then the results so far
+     * are in {@link ApiException#getResults()}. It goes on after a refusal and stops after an unknown outcome; the positions after
      * that are in the list with {@code attempted} false. Check every result: a refused close is a command with state REJECTED, and SUBMITTED
      * means "sent, result not known yet" ({@link CTraderService#waitForResult}).
      */
     public List<CloseResult> closeAll(String symbol) {
-        String connectionId = service.getAccount().getId();
+        Link connectionId = service.getAccount().link();
         List<CloseResult> results = new ArrayList<>();
-        boolean stopped = false;
+        boolean stopped = false, told = false;
+        ApiException last = null;
         for (Position p : service.positions(symbol, connectionId)) {
             CloseResult result = stopped ? new CloseResult(p.getId(), null, null, null, false) : closeOne(p, connectionId);
             results.add(result);
-            stopped |= result.isUnknown() || Thread.currentThread().isInterrupted();
+            stopped |= result.isUnknown();
+            if (Thread.currentThread().isInterrupted() || service.getAccount().isClosed()) {
+                stopped = true;
+                last = result.error() != null ? result.error() : last;
+                told = true;
+            }
+        }
+        if (told) {
+            // You stopped it. Returning normally would hide that, and a loop would go on trading.
+            ApiException why = last instanceof TradeOutcomeUnknownException ? last
+                    : new ApiException("CANCELLED", "closeAll was stopped. See getResults() for what was done.", Status.Code.CANCELLED, last);
+            throw why.withResults(results);
         }
         return results;
     }
 
-    private CloseResult closeOne(Position p, String connectionId) {
+    private CloseResult closeOne(Position p, Link connectionId) {
         try {
             needQuantity(p);
         } catch (ApiException e) {
@@ -199,7 +219,9 @@ public final class CTraderSugar {
         try {
             return new CloseResult(p.getId(), requestId, closeWhole(p, requestId, connectionId), null, true);
         } catch (ApiException e) {
-            return new CloseResult(p.getId(), requestId, null, e, true);
+            return new CloseResult(p.getId(), requestId, null, e, e.getClientRequestId() != null && !e.getCode().equals("CANCELLED") || e instanceof TradeOutcomeUnknownException);
+        } catch (RuntimeException e) {
+            return new CloseResult(p.getId(), requestId, null, new TradeOutcomeUnknownException("PositionClose", requestId, connectionId.id(), "an error inside the SDK", e, null), true);
         }
     }
 }

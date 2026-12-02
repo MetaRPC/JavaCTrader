@@ -1,7 +1,9 @@
+import examples.Stop;
 import examples.lowlevel.LowLevelExample;
 import examples.services.QuickStartExample;
 import examples.services.StreamingExample;
 import examples.sugar.TradingExample;
+import pro.mrpc.ctrader.exceptions.ApiException;
 
 /** Runs one example: run.sh / run.bat with 1-4 and, if you like, --api-key=your_key (else MRPC_API_KEY, else TRIAL). */
 public final class Program {
@@ -19,6 +21,17 @@ public final class Program {
                 choice = arg;
             }
         }
+        try {
+            run(choice, apiKey);
+        } catch (Stop stopped) {
+            System.out.println("Stopped.");
+        } catch (ApiException e) {
+            System.out.println(e.getCode() + ": " + e.getMessage());
+            System.exit(1);
+        }
+    }
+
+    private static void run(String choice, String apiKey) {
         switch (choice) {
             case "1" -> QuickStartExample.run(apiKey);
             case "2" -> StreamingExample.run(apiKey);

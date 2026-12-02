@@ -1,6 +1,7 @@
 package examples.services;
 
 import examples.SignIn;
+import examples.Stop;
 import pro.mrpc.ctrader.CTraderAccount;
 import pro.mrpc.ctrader.CTraderService;
 
@@ -12,7 +13,7 @@ public final class QuickStartExample {
 
     public static void run(String apiKey) {
         try (CTraderAccount account = SignIn.account(apiKey)) {
-            try {
+            Stop.guard(account, () -> {
                 if (!SignIn.connect(account)) {
                     return;
                 }
@@ -20,9 +21,7 @@ public final class QuickStartExample {
                 System.out.println("balance " + service.balance() + ", equity " + service.equity() + "   (null = not available)");
                 CTraderService.BidAsk price = service.quote("EURUSD");
                 System.out.println("EURUSD " + price.bid() + " / " + price.ask());
-            } finally {
-                SignIn.disconnect(account);
-            }
+            });
         }
     }
 }

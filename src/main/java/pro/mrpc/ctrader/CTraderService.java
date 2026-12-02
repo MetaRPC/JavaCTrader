@@ -56,11 +56,11 @@ public final class CTraderService {
     Duration positionWait = Duration.ofSeconds(5);
 
     private final CTraderAccount account;
-    private final Map<String, Symbols> symbols = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+    private final Map<Link, Symbols> symbols = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
         private static final long serialVersionUID = 1L;
 
         @Override
-        protected boolean removeEldestEntry(Map.Entry<String, Symbols> eldest) {
+        protected boolean removeEldestEntry(Map.Entry<Link, Symbols> eldest) {
             return size() > REMEMBERED_LISTS;
         }
     });
@@ -88,13 +88,13 @@ public final class CTraderService {
 
     /**
      * Finds an instrument: by name exactly as written, else by name in any case, else by id. When several names differ only in case and none
-     * is exactly the one asked for, it throws SYMBOL_AMBIGUOUS. The list is kept per connection and read again when nothing is found.
+     * is exactly the one asked for, it throws SYMBOL_AMBIGUOUS. The list is kept for one Connect and read again when nothing is found.
      */
     public Instrument symbol(String nameOrId) {
-        return symbol(nameOrId, account.getId());
+        return symbol(nameOrId, account.link());
     }
 
-    Instrument symbol(String nameOrId, String connectionId) {
+    Instrument symbol(String nameOrId, Link connectionId) {
         CTraderAccount.needId(nameOrId, "symbol");
         Symbols known = symbols.get(connectionId);
         Instrument found = known == null ? null : known.find(nameOrId);
@@ -107,7 +107,7 @@ public final class CTraderService {
     /** Finds an instrument by its id only. */
     public Instrument symbolById(String id) {
         CTraderAccount.needId(id, "symbol");
-        String connectionId = account.getId();
+        Link connectionId = account.link();
         Symbols known = symbols.get(connectionId);
         Instrument found = known == null ? null : known.byId(id);
         if (found == null) {
@@ -116,7 +116,7 @@ public final class CTraderService {
         return found != null ? found : notFound(id);
     }
 
-    private Symbols readSymbols(String connectionId) {
+    private Symbols readSymbols(Link connectionId) {
         List<Instrument> all = account.symbols(connectionId).getInstrumentsList();
         Symbols read = new Symbols(all);
         if (!all.isEmpty()) {
@@ -131,7 +131,7 @@ public final class CTraderService {
 
     /** Bid and ask of a symbol. */
     public BidAsk quote(String symbol) {
-        String connectionId = account.getId();
+        Link connectionId = account.link();
         Quote q = account.quote(symbol(symbol, connectionId).getId(), connectionId);
         return new BidAsk(dec(q.getBid()), dec(q.getAsk()));
     }
@@ -143,10 +143,10 @@ public final class CTraderService {
 
     /** Open positions of one symbol (all when null). */
     public List<Position> positions(String symbol) {
-        return positions(symbol, account.getId());
+        return positions(symbol, account.link());
     }
 
-    List<Position> positions(String symbol, String connectionId) {
+    List<Position> positions(String symbol, Link connectionId) {
         if (symbol == null) {
             return account.openedOrders(connectionId).getPositionsList();
         }
@@ -165,7 +165,7 @@ public final class CTraderService {
     /** Price bars between two times (unix milliseconds), at most 31 days and 1000 bars. Check {@code getHasMore()}. */
     public BarsReply bars(String symbol, String period, long fromMs, long toMs) {
         needRange(fromMs, toMs);
-        String connectionId = account.getId();
+        Link connectionId = account.link();
         return account.bars(BarsRequest.newBuilder().setSymbolId(symbol(symbol, connectionId).getId()).setPeriod(period).setFromMs(fromMs).setToMs(toMs)
                 .setLimit(MAX_LIMIT).build(), connectionId);
     }
@@ -195,11 +195,11 @@ public final class CTraderService {
      * @param clientRequestId 8-100 of [A-Za-z0-9_-]; null generates one
      */
     public Command order(String symbol, String side, String type, BigDecimal quantity, BigDecimal price, BigDecimal stopLoss, BigDecimal takeProfit, String clientRequestId) {
-        String connectionId = account.getId();
+        Link connectionId = account.link();
         return account.orderSend(prepare(connectionId, symbol, side, type, quantity, price, stopLoss, takeProfit, clientRequestId), connectionId);
     }
 
-    private PlaceOrderRequest prepare(String connectionId, String symbol, String side, String type, BigDecimal quantity, BigDecimal price, BigDecimal stopLoss,
+    private PlaceOrderRequest prepare(Link connectionId, String symbol, String side, String type, BigDecimal quantity, BigDecimal price, BigDecimal stopLoss,
                                       BigDecimal takeProfit, String clientRequestId) {
         if (!"buy".equals(side) && !"sell".equals(side)) {
             throw new IllegalArgumentException("side must be buy or sell");
@@ -247,83 +247,126 @@ public final class CTraderService {
 
     /**
      * Places a market order, waits for its result and looks for the position. The order is sent exactly once. When its answer is lost, this asks
-     * what became of it; it throws {@link TradeOutcomeUnknownException} only when that cannot be found out.
+     * what became of it; it throws {@link TradeOutcomeUnknownException} only when that cannot be found out, or when you stop it (interrupt the
+     * thread, close the account) after the order was sent.
      *
      * <p>Look at the position, not only at the state: COMPLETED means "processing finished", and an order can be filled in part or not at all.
      */
     public MarketResult marketAndWait(String symbol, String side, BigDecimal quantity, Duration timeout) {
-        long until = System.nanoTime() + timeout.toNanos();
-        String connectionId = account.getId();
+        CTraderAccount.checkWait(timeout);
+        Link connectionId = account.link();
         PlaceOrderRequest request = prepare(connectionId, symbol, side, "market", quantity, null, null, null, newRequestId());
         List<Position> before = account.openedOrders(connectionId).getPositionsList();
-        Command command;
+        long until = System.nanoTime() + timeout.toNanos();
+        Command command = null;
         try {
-            command = account.orderSend(request, connectionId);
-        } catch (TradeOutcomeUnknownException lost) {
-            command = resolveOutcome(lost, timeout);
-            if (command == null) {
-                throw lost;
+            try {
+                command = account.orderSend(request, connectionId);
+            } catch (TradeOutcomeUnknownException lost) {
+                command = resolveOutcome(lost, left(until));
+                if (command == null) {
+                    throw lost;
+                }
             }
+            command = waitForResult(command, connectionId.id(), left(until));
+            if (command.getState() == CommandState.REJECTED || command.getState() == CommandState.EXPIRED_BEFORE_DISPATCH) {
+                return new MarketResult(command, null, null, false, List.of(), true);
+            }
+            return findPosition(command, request, before, connectionId);
+        } catch (TradeOutcomeUnknownException e) {
+            throw e;
+        } catch (ApiException e) {
+            if (command == null) {
+                throw e; // refused, or never sent
+            }
+            throw unknown(command, connectionId.id(), e.getMessage(), e);
+        } catch (RuntimeException e) {
+            throw new TradeOutcomeUnknownException("OrderSend", request.getClientRequestId(), connectionId.id(), "an error inside the SDK", e, command);
         }
-        command = waitForResult(command, Duration.ofNanos(Math.max(0, until - System.nanoTime())));
-        if (command.getState() == CommandState.REJECTED || command.getState() == CommandState.EXPIRED_BEFORE_DISPATCH) {
-            return new MarketResult(command, null, null, List.of(), true);
-        }
-        return findPosition(command, request, before, connectionId);
     }
 
-    private MarketResult findPosition(Command command, PlaceOrderRequest request, List<Position> before, String connectionId) {
+    private static Duration left(long until) {
+        return Duration.ofNanos(Math.max(0, until - System.nanoTime()));
+    }
+
+    private static TradeOutcomeUnknownException unknown(Command command, String connectionId, String why, Throwable cause) {
+        return new TradeOutcomeUnknownException(command.getOperation(), command.getClientRequestId(), connectionId, why, cause, command);
+    }
+
+    private MarketResult findPosition(Command command, PlaceOrderRequest request, List<Position> before, Link connectionId) {
         long until = System.nanoTime() + positionWait.toNanos();
         boolean read = false;
         while (true) {
             try {
-                List<Position> now = account.openedOrders(connectionId).getPositionsList();
+                List<Position> now = account.askOrders(connectionId, atLeastASecond(until)).getPositionsList();
                 read = true;
                 List<Position> found = now.stream().filter(p -> belongs(p, command, request, before)).toList();
                 if (!found.isEmpty()) {
                     Position one = found.size() == 1 ? found.get(0) : null;
-                    return new MarketResult(command, one, one == null ? null : opened(one, before), found, true);
+                    return new MarketResult(command, one, one == null ? null : opened(one, request, before), one != null && same(one, before) != null, found, true);
                 }
             } catch (ApiException e) {
                 read = false;
-                if (Thread.currentThread().isInterrupted() || !keepAsking(e)) {
-                    return new MarketResult(command, null, null, List.of(), false);
+                if (Thread.currentThread().isInterrupted() || account.isClosed()) {
+                    throw unknown(command, connectionId.id(), "the search for its position was stopped", e);
+                }
+                if (!keepAsking(e)) {
+                    return new MarketResult(command, null, null, false, List.of(), false);
                 }
             }
             if (System.nanoTime() - until >= 0) {
-                return new MarketResult(command, null, null, List.of(), read);
+                return new MarketResult(command, null, null, false, List.of(), read);
             }
             try {
                 CTraderAccount.pause(200);
             } catch (ApiException interrupted) {
-                return new MarketResult(command, null, null, List.of(), read);
+                throw unknown(command, connectionId.id(), "the search for its position was interrupted", interrupted);
             }
         }
+    }
+
+    private static Duration atLeastASecond(long until) {
+        return Duration.ofNanos(Math.max(Duration.ofSeconds(1).toNanos(), until - System.nanoTime()));
+    }
+
+    /** The position with this id before the order, or null. */
+    private static Position same(Position p, List<Position> before) {
+        return before.stream().filter(old -> old.getId().equals(p.getId())).findFirst().orElse(null);
     }
 
     private static boolean belongs(Position p, Command command, PlaceOrderRequest request, List<Position> before) {
         if (!command.getPositionId().isEmpty()) {
             return p.getId().equals(command.getPositionId());
         }
-        if (!p.getSymbolId().equals(request.getSymbolId()) || !p.getSide().equals(request.getSide())) {
+        if (!p.getSymbolId().equals(request.getSymbolId())) {
             return false;
         }
-        BigDecimal opened = opened(p, before);
-        return opened == null || opened.signum() > 0;
+        Position old = same(p, before);
+        if (old == null) {
+            return p.getSide().equals(request.getSide());
+        }
+        // On an account that merges positions the order changes an older one: bigger on its own side, smaller or turned round on the other.
+        BigDecimal size = dec(p.getQuantity()), oldSize = dec(old.getQuantity());
+        boolean grown = size != null && oldSize != null && size.compareTo(oldSize) > 0, smaller = size != null && oldSize != null && size.compareTo(oldSize) < 0;
+        boolean turned = !p.getSide().equals(old.getSide());
+        return turned || (p.getSide().equals(request.getSide()) ? grown : smaller);
     }
 
-    /** The units of a position that were not there before; null when its size is not available. */
-    private static BigDecimal opened(Position p, List<Position> before) {
+    /** The units this order opened. Null means "cannot tell": the size is missing, or the order went against an older position. */
+    private static BigDecimal opened(Position p, PlaceOrderRequest request, List<Position> before) {
         BigDecimal size = dec(p.getQuantity());
-        if (size == null) {
+        Position old = same(p, before);
+        if (size == null || !p.getSide().equals(request.getSide())) {
             return null;
         }
-        for (Position old : before) {
-            if (old.getId().equals(p.getId()) && dec(old.getQuantity()) != null) {
-                return size.subtract(dec(old.getQuantity()));
-            }
+        if (old == null) {
+            return size;
         }
-        return size;
+        BigDecimal oldSize = dec(old.getQuantity());
+        if (oldSize == null || !old.getSide().equals(p.getSide()) || size.compareTo(oldSize) <= 0) {
+            return null;
+        }
+        return size.subtract(oldSize);
     }
 
     // ---------------------------------------------------------------- what became of a trade
@@ -340,25 +383,47 @@ public final class CTraderService {
 
     /**
      * Waits for the final state of a trade, on the connection it was sent on, also through short outages. It only reads; it never sends a trade.
+     * When you stop the wait (interrupt the thread, close the account) it throws {@link TradeOutcomeUnknownException} with the last state.
      * When the time is over it returns the last state, which may be ACCEPTED, DISPATCHING, SUBMITTED or EXECUTION_UNKNOWN: that is not a success.
      * An order that rests until its price is reached stays SUBMITTED, so it is returned as soon as its order id is known.
      * On cTrader only OrderSend can be settled later. For the other four an EXECUTION_UNKNOWN stays that: read the positions and orders.
      */
     public Command waitForResult(Command command, Duration timeout) {
+        CTraderAccount.checkWait(timeout);
         if (isFinal(command)) {
             return command;
         }
-        Asked asked = ask(command.getOperation(), command.getClientRequestId(), connectionOf(command.getOperation(), command.getClientRequestId()), timeout);
-        if (asked.last == null && asked.error != null && !keepAsking(asked.error) && !Thread.currentThread().isInterrupted()) {
-            throw about(asked.error, command.getClientRequestId(), null);
+        return waitForResult(command, account.connectionOf(command.getOperation(), command.getClientRequestId(), command), timeout);
+    }
+
+    /** The same for a command of a given connection: needed when a request id was used on several connections (AMBIGUOUS_REQUEST_ID). */
+    public Command waitForResult(Command command, String connectionId, Duration timeout) {
+        CTraderAccount.checkWait(timeout);
+        if (isFinal(command)) {
+            return command;
         }
-        return asked.last == null ? command : asked.last;
+        Asked asked = ask(command.getOperation(), command.getClientRequestId(), connectionId, timeout);
+        Command last = asked.last == null ? command : asked.last;
+        if (asked.stopped) {
+            throw unknown(last, connectionId, "the wait for its result was stopped", asked.error);
+        }
+        if (asked.last == null && asked.error != null && !keepAsking(asked.error)) {
+            throw about(asked.error, command.getClientRequestId(), connectionId);
+        }
+        return last;
     }
 
     /** The same for an operation (for example OrderSend) and its request id. Throws when the service gave no state at all in that time. */
     public Command waitForResult(String operation, String clientRequestId, Duration timeout) {
-        String connectionId = connectionOf(operation, clientRequestId);
-        Asked asked = ask(operation, clientRequestId, connectionId, timeout);
+        return waitForResult(operation, clientRequestId, account.connectionOf(operation, clientRequestId, null), timeout);
+    }
+
+    /** The same on a given connection. */
+    public Command waitForResult(String operation, String clientRequestId, String connectionId, Duration timeout) {
+        Asked asked = ask(operation, clientRequestId, connectionId, CTraderAccount.checkWait(timeout));
+        if (asked.stopped) {
+            throw new TradeOutcomeUnknownException(operation, clientRequestId, connectionId, "the wait for its result was stopped", asked.error, asked.last);
+        }
         if (asked.last == null) {
             throw about(asked.error, clientRequestId, connectionId);
         }
@@ -375,11 +440,11 @@ public final class CTraderService {
      * sends the trade again.
      *
      * <p>Returns null when the service has no record of the trade. That alone does not prove that nothing happened: <b>check your positions</b>.
-     * When it cannot find out, it throws the exception it was given again, so that the request id is not lost.
+     * When it cannot find out, or when you stop it, it throws the exception it was given again, so that the request id is not lost.
      */
     public Command resolveOutcome(TradeOutcomeUnknownException lost, Duration timeout) {
-        Asked asked = ask(lost.getOperation(), lost.getClientRequestId(), lost.getConnectionId(), timeout);
-        if (asked.last != null || asked.noRecord) {
+        Asked asked = ask(lost.getOperation(), lost.getClientRequestId(), lost.getConnectionId(), CTraderAccount.checkWait(timeout));
+        if (!asked.stopped && (asked.last != null || asked.noRecord)) {
             return asked.last;
         }
         if (asked.error != null) {
@@ -399,11 +464,12 @@ public final class CTraderService {
     }
 
     /** What the asking brought: the last state, or that there is no record, or why nothing is known. */
-    private record Asked(Command last, boolean noRecord, ApiException error) {
+    private record Asked(Command last, boolean noRecord, ApiException error, boolean stopped) {
     }
 
     private Asked ask(String operation, String clientRequestId, String connectionId, Duration timeout) {
         long until = System.nanoTime() + timeout.toNanos();
+        boolean first = true;
         long pause = 200;
         long missingSince = 0;
         boolean missing = false;
@@ -412,34 +478,42 @@ public final class CTraderService {
         while (true) {
             long left = until - System.nanoTime();
             try {
-                last = account.askCommand(operation, clientRequestId, connectionId, Duration.ofNanos(Math.max(Duration.ofSeconds(1).toNanos(), Math.min(left, ONE_QUESTION.toNanos()))));
+                last = account.askCommand(operation, clientRequestId, connectionId, Duration.ofNanos(Math.max(Duration.ofMillis(first ? 1000 : 50).toNanos(), Math.min(left, ONE_QUESTION.toNanos()))));
+                first = false;
                 error = null;
                 missing = false;
                 if (isFinal(last) || isResting(operation, clientRequestId, connectionId, last)) {
-                    return new Asked(last, false, null);
+                    return new Asked(last, false, null, false);
                 }
             } catch (ApiException e) {
                 error = e;
+                first = false;
+                if (Thread.currentThread().isInterrupted() || account.isClosed()) {
+                    return new Asked(last, false, e, true);
+                }
                 if (last == null && e.getStatusCode() == Status.Code.NOT_FOUND && "Command not found.".equals(e.getMessage())) {
                     if (!missing) {
                         missing = true;
                         missingSince = System.nanoTime();
                     }
                     if (System.nanoTime() - missingSince >= noRecordWait.toNanos() || left <= 0) {
-                        return new Asked(null, true, e);
+                        return new Asked(null, true, e, false);
                     }
                 } else if (!keepAsking(e)) {
-                    return new Asked(last, false, e);
+                    return new Asked(last, false, e, false);
                 }
             }
             left = until - System.nanoTime();
-            if (left <= 0 || account.isClosed()) {
-                return new Asked(last, false, error);
+            if (account.isClosed() || Thread.currentThread().isInterrupted()) {
+                return new Asked(last, false, error, true);
+            }
+            if (left <= 0) {
+                return new Asked(last, false, error, false);
             }
             try {
                 CTraderAccount.pause(Math.max(1, Math.min(pause, left / 1_000_000)));
             } catch (ApiException interrupted) {
-                return new Asked(last, false, interrupted);
+                return new Asked(last, false, interrupted, true);
             }
             pause = Math.min(pause * 2, 1000);
         }
@@ -468,13 +542,13 @@ public final class CTraderService {
         if (command.getState() != CommandState.SUBMITTED || !operation.equals("OrderSend") || command.getOrderId().isEmpty()) {
             return false;
         }
-        CTraderAccount.Sent sent = account.sent(operation, clientRequestId);
-        if (sent != null) {
-            return sent.resting();
+        Boolean resting = account.isResting(operation, clientRequestId, connectionId);
+        if (resting != null) {
+            return resting;
         }
         // Sent by another run of the program: look at the order itself.
         try {
-            for (Order o : account.openedOrders(connectionId).getOrdersList()) {
+            for (Order o : account.askOrders(Link.unchecked(connectionId), Duration.ofSeconds(2)).getOrdersList()) {
                 if (o.getId().equals(command.getOrderId())) {
                     return !o.getType().equals("market");
                 }
@@ -485,13 +559,14 @@ public final class CTraderService {
         return false;
     }
 
-    private String connectionOf(String operation, String clientRequestId) {
-        CTraderAccount.Sent sent = account.sent(operation, clientRequestId);
-        return sent != null ? sent.connectionId() : account.getId();
-    }
-
     private static ApiException about(ApiException e, String clientRequestId, String connectionId) {
         return new ApiException(e.getCode(), e.getMessage(), e.getStatusCode(), e, clientRequestId, connectionId);
+    }
+
+    /** Without the key and the connection. */
+    @Override
+    public String toString() {
+        return "CTraderService[" + account + "]";
     }
 
     static String newRequestId() {

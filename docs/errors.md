@@ -8,7 +8,10 @@ All errors from the service are `ApiException` (unchecked).
 | `getStatusCode()` | the gRPC status |
 | `getMessage()` | text for people |
 | `getClientRequestId()` | the request id, when it is about a trade that was sent |
-| `getConnectionId()` | the connection of that trade, or the one a lost `connect` may have opened |
+| `getConnectionId()` | the connection of that trade, or the one a failed `connect` asked for. It is a secret and not part of the message |
+| `getResults()` | what `closeAll` had done when you stopped it |
+
+Exceptions can be sent to another process (Java serialisation): every field survives, the cause travels as text.
 
 `TradeOutcomeUnknownException` is an `ApiException` with code `TRADE_OUTCOME_UNKNOWN`. See [Trading safely](trading.md).
 
@@ -45,6 +48,9 @@ All errors from the service are `ApiException` (unchecked).
 | `BAD_RESPONSE` | the answer makes no sense | try again |
 | `SYMBOL_NOT_FOUND` | no such symbol on this account | check the name |
 | `SYMBOL_AMBIGUOUS` | several symbols differ only in upper and lower case | write it exactly, or use `symbolById` |
+| `AMBIGUOUS_REQUEST_ID` | you used one request id on several connections | say which: `waitForResult(command, connectionId, timeout)` |
+| `CONNECTION_CHANGED` | the connection this started on was closed or belongs to another account now | nothing was sent; start again |
+| `CANCELLED` | you interrupted the thread or closed the account | nothing was sent, or see `getResults()` |
 | `POSITION_NOT_FOUND` | this position is not open | nothing was sent |
 | `QUANTITY_NOT_AVAILABLE` | the broker did not give the size of the position | close it with a quantity |
 | `STREAM_ENDED`, `STREAM_SILENT` | only in the stream listener: the stream subscribes again | nothing |
@@ -60,7 +66,9 @@ Error codes of refused trades, such as `NOT_ENOUGH_MONEY`, are in the command (`
 | the five trading calls | **never** |
 | streams | subscribe again, see [Streaming](streaming.md) |
 
-Each call has a time limit of 30 seconds. Change it with `setCallTimeout`.
+Each call has a time limit of 30 seconds. Change it with `setCallTimeout` (1 millisecond to 1 hour). Waiting times are 0 to 24 hours. Other values are refused.
+
+One account object may be used from several threads.
 
 ## Limits
 

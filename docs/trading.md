@@ -6,23 +6,34 @@
 CTraderSugar sugar = new CTraderSugar(account);
 CTraderService service = sugar.getService();
 
-// 1. Send once, wait for the result, find the position. Units, not lots.
+// 1. Do not start when the symbol already has a position: on an account that merges positions you would change it.
+if (!service.positions("EURUSD").isEmpty()) {
+    return;
+}
+
+// 2. Send once, wait for the result, find the position. Units, not lots.
 MarketResult bought = sugar.buyMarketAndWait("EURUSD", new BigDecimal("1000"));
 if (!bought.hasPosition()) {
     System.out.println("WARNING: no position found, but one may be open. State " + bought.command().getState());
     return;
 }
-System.out.println("opened " + bought.opened() + " units");      // can be less than you asked for
+System.out.println("opened " + bought.opened() + " units");      // can be less than you asked for; null = cannot tell
+if (!bought.isNew()) {
+    System.out.println("WARNING: it was there before. Close only opened() units and leave its stop loss alone.");
+    return;
+}
 
-// 2. Protect it. null = leave unchanged.
+// 3. Protect it. null = leave unchanged.
 service.waitForResult(sugar.protect(bought.position().getId(), new BigDecimal("1.08000"), null));
 
-// 3. Close it, and check that it is gone.
-service.waitForResult(sugar.close(bought.position().getId()));
+// 4. Close what this order bought, and check that it is gone.
+service.waitForResult(sugar.close(bought.position().getId(), bought.opened()));
 boolean stillOpen = service.positions("EURUSD").stream().anyMatch(p -> p.getId().equals(bought.position().getId()));
 ```
 
-cTrader does not accept a stop loss or take profit on a market order. That is why step 2 is a step of its own.
+From step 2 until the position is gone, every error must tell you that a position may be open. The trading example (`examples/sugar/TradingExample.java`) shows how, also for Ctrl+C.
+
+cTrader does not accept a stop loss or take profit on a market order. That is why step 3 is a step of its own.
 
 ## States of a command
 
@@ -41,6 +52,27 @@ Only `COMPLETED`, `REJECTED` and `EXPIRED_BEFORE_DISPATCH` are final. A refused 
 `waitForResult` waits up to 45 seconds, also through short outages, and returns the last state. It only asks. It never sends a trade.
 
 On cTrader only `OrderSend` can be settled later. A close, cancel or change that is `EXECUTION_UNKNOWN` stays that for ever. Read the positions and orders instead.
+
+## Accounts that merge positions (netting)
+
+There an order does not open a position of its own. It makes an older one bigger, smaller, or turns it round. `buyMarketAndWait` reports this:
+
+| | Meaning |
+| :-- | :-- |
+| `isNew()` | the position holds only the units of this order |
+| `existedBefore()` | it holds older units too |
+| `opened()` | units this order added. `null` = cannot tell, for example when the order went against the older position |
+
+`close(positionId)` closes all of it, the older units too. Use `close(positionId, opened)`.
+
+## Stopping
+
+Interrupt the thread, or close the account:
+
+- **Nothing new is sent** on an interrupted thread: a trading call throws `ApiException` `CANCELLED`.
+- **A trade on its way, and a wait for its result** (`waitForResult`, `resolveOutcome`, `buyMarketAndWait`) throw `TradeOutcomeUnknownException` with the request id and `getLastCommand()`.
+- **`closeAll`** throws too. `getResults()` holds what it had done.
+- The thread stays interrupted, so a loop "trade, wait, trade" ends. `disconnect` and `disconnectAll` still work.
 
 ## A trading call is sent exactly once
 
@@ -78,7 +110,7 @@ for (CloseResult r : sugar.closeAll()) {
 
 ## Symbols
 
-Symbol ids differ between accounts. The SDK keeps the symbol list per connection, so a name always means the symbol of that account. A name is looked up as written first, then in any case. When two names differ only in case and you wrote neither, you get `SYMBOL_AMBIGUOUS` and nothing is sent.
+Symbol ids differ between accounts. The SDK keeps the symbol list for one connect of one connection, so a name always means the symbol of that account. A name is looked up as written first, then in any case. When two names differ only in case and you wrote neither, you get `SYMBOL_AMBIGUOUS` and nothing is sent.
 
 ## Two accounts on one object
 
@@ -97,4 +129,4 @@ service.order("EURUSD", "buy", "limit", units, price, stopLoss, takeProfit, "my-
 account.getCommand("OrderSend", "my-request-1", connectionId);
 ```
 
-The same request id protects you from a double trade only on the same connection id.
+The same request id protects you from a double trade only on the same connection id. If you use one id on several connections, name the connection when you ask: `waitForResult(command, connectionId, timeout)`. Otherwise you can get `AMBIGUOUS_REQUEST_ID`, never the answer of another account.

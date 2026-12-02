@@ -19,6 +19,10 @@ try (EventStream events = account.onQuotes(List.of(id))) {
 
 The loop waits for the next event. Read one stream from one thread. These end it quietly: `events.close()` from any thread, closing the account, or interrupting the reading thread.
 
+## When your loop is slow
+
+You get the newest data, not a backlog: the newest quote of each symbol, the newest list of positions and orders, the newest account figures. `events.getSkipped()` counts what was replaced, and `getSequence()` has gaps then. `getTimestampMs()` tells how old an event is. Always close a stream you do not read any more: it receives events until then.
+
 ## When the service goes away
 
 The stream subscribes again by itself, after 0.5 to 10 seconds, when
@@ -46,7 +50,7 @@ account.setStreamReconnecting((stream, reason) -> System.out.println(stream + " 
 
 ## Two accounts
 
-A stream stays with the connection it was opened on, also when you connect the same object to another account.
+A stream stays with the connection it was opened on, also when you connect the same object to another account. When that connection is closed, or its id goes to another account, the stream ends with `CONNECTION_CHANGED`.
 
 ## Dead links
 

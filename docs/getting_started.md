@@ -40,6 +40,7 @@ import pro.mrpc.ctrader.*;
 import pro.mrpc.ctrader.api.*;
 
 try (CTraderAccount account = new CTraderAccount("your_mrpc_api_key")) {
+    Runtime.getRuntime().addShutdownHook(new Thread(account::disconnectAll));   // Ctrl+C skips finally in Java
     try {
         account.authenticateWithTokens(accessToken);
         for (ProviderAccount a : account.getAccounts()) {
@@ -51,9 +52,7 @@ try (CTraderAccount account = new CTraderAccount("your_mrpc_api_key")) {
         System.out.println(service.balance());
         System.out.println(service.quote("EURUSD"));
     } finally {
-        for (String id : account.getConnectionIds()) {
-            account.disconnect(id);              // stops the cost; open positions stay at the broker
-        }
+        account.disconnectAll();                 // stops the cost; open positions stay at the broker
     }
 }
 ```
@@ -71,4 +70,4 @@ try (CTraderAccount account = new CTraderAccount("your_mrpc_api_key")) {
 | 3 | `examples/sugar/TradingExample.java` | opens, protects and closes the smallest position on a demo account |
 | 4 | `examples/lowlevel/LowLevelExample.java` | bars, deals and instruments with raw messages |
 
-They list your accounts, ask which one to use, refuse live accounts and always disconnect.
+They list your accounts, ask which one to use, refuse live accounts, and disconnect also on Ctrl+C.

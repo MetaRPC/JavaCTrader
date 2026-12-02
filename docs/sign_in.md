@@ -38,7 +38,7 @@ Show the list and let the user choose. The list can be empty.
 ## Keep the connection
 
 - `account.getGrantId()` is the grant. Store it and use `account.connect(accountId, grantId)` on the next run. No new sign-in is needed.
-- `account.getId()` is the newest connection. Give a GUID to the constructor to use the same connection on every run. Without one, every `connect` makes a new one. A trial ignores your GUID.
+- `account.getId()` is the newest connection. Give a GUID to the constructor to use the same connection on every run. Without one, every `connect` makes a new one. A trial ignores your GUID. After a disconnect the same GUID can be used for another account: streams and operations of the first account then end with `CONNECTION_CHANGED`, and the symbol list is read again.
 - `account.getConnectionIds()` lists every connection that is still open. Connecting again does not close the earlier one.
 - `account.connectByToken()` checks the connection with that id and opens no new one.
 

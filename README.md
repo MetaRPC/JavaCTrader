@@ -6,7 +6,7 @@ Read accounts, stream prices and trade on CTrader from any Java app. You talk to
 
 > **Demo accounts only for now.** The production service currently accepts CTrader demo accounts, not live ones.
 
-> **Money: an open connection costs money until you disconnect it.** The first hour is the minimum. Ending your program or calling `close()` does **not** stop it. Call `disconnect()` in a `finally` block, as below. [More about billing](docs/billing.md).
+> **Money: an open connection costs money until you disconnect it.** The first hour is the minimum. Ending your program or calling `close()` does **not** stop it. Call `disconnectAll()` in a `finally` block **and** in a shutdown hook, as below: Java skips `finally` when a program is stopped with Ctrl+C or SIGTERM. [More about billing](docs/billing.md).
 
 ## Install
 
@@ -40,6 +40,7 @@ import java.util.Scanner;
 
 // Get your API key at https://mrpc.pro/my
 try (CTraderAccount account = new CTraderAccount("your_mrpc_api_key")) {
+    Runtime.getRuntime().addShutdownHook(new Thread(account::disconnectAll));   // Ctrl+C skips finally in Java
     try {
         // Sign in through your browser (or use authenticateWithTokens if you already have a Spotware access token)
         CTraderSignIn signIn = account.beginBrowserSignIn();
@@ -66,8 +67,9 @@ try (CTraderAccount account = new CTraderAccount("your_mrpc_api_key")) {
         AccountSummaryReply summary = account.accountSummary();
         System.out.println(summary.getBalance().getValue() + " " + summary.getCurrency());
     } finally {
-        for (String id : account.getConnectionIds()) {
-            account.disconnect(id);                             // stops the cost
+        List<String> open = account.disconnectAll();            // stops the cost
+        if (!open.isEmpty()) {
+            System.out.println("WARNING: still open and costing money: " + open);
         }
     }
 }
@@ -81,7 +83,7 @@ Without a key in the code the SDK uses the environment variable `MRPC_API_KEY`. 
 ./run.sh 1        # Windows: run.bat 1
 ```
 
-1 = quick start, 2 = streaming, 3 = trading (demo only), 4 = low level. They list your accounts, ask which one to use, refuse live accounts and always disconnect.
+1 = quick start, 2 = streaming, 3 = trading (demo only), 4 = low level. They list your accounts, ask which one to use and refuse live accounts. When you press Ctrl+C they stop before the buy, or try once to close what they bought, then disconnect and warn you if something may still be open. Killing the program (`kill -9`, Task Manager) cannot be caught: nothing is closed then.
 They read `CTRADER_ACCESS_TOKEN`. Without it they use the browser.
 
 ## Three layers
@@ -99,10 +101,13 @@ They read `CTRADER_ACCESS_TOKEN`. Without it they use the browser.
 - **A trading call is sent exactly once.** If its answer is lost you get `TradeOutcomeUnknownException`. Call `resolveOutcome` and check your positions. Do not send the order again blindly.
 - **SUBMITTED means "sent, result not known yet".** Use `waitForResult`.
 - **COMPLETED means "processing finished", not "fully filled".** Use `buyMarketAndWait` and look at the position it found.
+- **On an account that merges positions (netting) your order can change an older position.** `buyMarketAndWait` tells you (`existedBefore()`). Then close only `opened()` units, and leave its stop loss alone.
+- **Interrupting the thread stops you for real.** Nothing new is sent on an interrupted thread. A wait that you stop throws `TradeOutcomeUnknownException` with everything known so far.
 - A refused trade is not an exception. It is a command with state `REJECTED` and an error code.
 - A command can also come back as `EXECUTION_UNKNOWN`. Use `resolveOutcome` and check your positions.
 - cTrader does not accept a stop loss or take profit on a market order. Open the position, then call `protect`.
 - **A refresh token is used up when you sign in with it.** Sign in with the access token only, or keep `getGrantId()` and use `connect(accountId, grantId)`.
+- A stream that is slower than the market gives you the newest data, not old data.
 - One object can connect a second account. The first connection stays open and keeps costing money until you disconnect it. Running operations and streams stay on the account they started on.
 - Reads are retried up to twice when the service is briefly unavailable. Streams subscribe again by themselves.
 - Errors are `ApiException`. Its `getCode()` holds a stable reason such as `TERMINAL_INSTANCE_NOT_FOUND`.
