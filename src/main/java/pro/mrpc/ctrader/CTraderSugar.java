@@ -183,7 +183,8 @@ public final class CTraderSugar {
     /**
      * Closes every open position (of one symbol when given), one after another, and returns one result per position. It throws when the
      * positions cannot be read, before anything is sent, and when you stop it (interrupt the thread, close the account): then the results so far
-     * are in {@link ApiException#getResults()}. It goes on after a refusal and stops after an unknown outcome; the positions after
+     * are in {@link ApiException#getResults()}, and it is a {@link TradeOutcomeUnknownException} when a close that was sent has no final answer.
+     * It goes on after a refusal and stops after an unknown outcome; the positions after
      * that are in the list with {@code attempted} false. Check every result: a refused close is a command with state REJECTED, and SUBMITTED
      * means "sent, result not known yet" ({@link CTraderService#waitForResult}).
      */
@@ -191,24 +192,32 @@ public final class CTraderSugar {
         Link connectionId = service.getAccount().link();
         List<CloseResult> results = new ArrayList<>();
         boolean stopped = false, told = false;
-        ApiException last = null;
         for (Position p : service.positions(symbol, connectionId)) {
             CloseResult result = stopped ? new CloseResult(p.getId(), null, null, null, false) : closeOne(p, connectionId);
             results.add(result);
             stopped |= result.isUnknown();
             if (Thread.currentThread().isInterrupted() || service.getAccount().isClosed()) {
                 stopped = true;
-                last = result.error() != null ? result.error() : last;
                 told = true;
             }
         }
         if (told) {
             // You stopped it. Returning normally would hide that, and a loop would go on trading.
-            ApiException why = last instanceof TradeOutcomeUnknownException ? last
-                    : new ApiException("CANCELLED", "closeAll was stopped. See getResults() for what was done.", Status.Code.CANCELLED, last);
-            throw why.withResults(results);
+            throw why(results, connectionId).withResults(results);
         }
         return results;
+    }
+
+    /** "Stopped" only when every close that was sent has its final answer. Else it is an unknown outcome, with the id of the first that has none. */
+    private ApiException why(List<CloseResult> results, Link connectionId) {
+        for (CloseResult r : results) {
+            if (r.error() instanceof TradeOutcomeUnknownException || r.command() != null && !CTraderService.isFinal(r.command())) {
+                return new TradeOutcomeUnknownException("PositionClose", r.clientRequestId(), connectionId.id(),
+                        "closeAll was stopped before its result was known", r.error(), r.command());
+            }
+        }
+        boolean closed = service.getAccount().isClosed() && !Thread.currentThread().isInterrupted();
+        return new ApiException(closed ? CTraderAccount.CLIENT_CLOSED : "CANCELLED", "closeAll was stopped. See getResults() for what was done.", Status.Code.CANCELLED, null);
     }
 
     private CloseResult closeOne(Position p, Link connectionId) {
@@ -221,7 +230,8 @@ public final class CTraderSugar {
         try {
             return new CloseResult(p.getId(), requestId, closeWhole(p, requestId, connectionId), null, true);
         } catch (ApiException e) {
-            return new CloseResult(p.getId(), requestId, null, e, e.getClientRequestId() != null && !e.getCode().equals("CANCELLED") || e instanceof TradeOutcomeUnknownException);
+            boolean sent = e.getConnectionId() != null; // an error without it was made here, before anything was sent
+            return new CloseResult(p.getId(), sent ? requestId : null, null, e, sent);
         } catch (RuntimeException e) {
             return new CloseResult(p.getId(), requestId, null, new TradeOutcomeUnknownException("PositionClose", requestId, connectionId.id(), "an error inside the SDK", e, null), true);
         }

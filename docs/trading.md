@@ -81,9 +81,9 @@ There an order does not open a position of its own. It makes an older one bigger
 
 Interrupt the thread, or close the account:
 
-- **Nothing new is sent** on an interrupted thread: a trading call throws `ApiException` `CANCELLED`.
+- **Nothing new is sent** on an interrupted thread: a trading call throws `ApiException` `CANCELLED`. On a closed account it throws `CLIENT_CLOSED`.
 - **A trade on its way, and a wait for its result** (`waitForResult`, `resolveOutcome`, `buyMarketAndWait`) throw `TradeOutcomeUnknownException` with the request id and `getLastCommand()`.
-- **`closeAll`** throws too. `getResults()` holds what it had done.
+- **`closeAll`** throws too. `getResults()` holds what it had done. It is a `TradeOutcomeUnknownException` when a close that was sent has no final answer yet, with the request id of the first such close. Otherwise it is `CANCELLED`, or `CLIENT_CLOSED` when you closed the account.
 - The thread stays interrupted, so a loop "trade, wait, trade" ends. `disconnect` and `disconnectAll` still work.
 
 ## A trading call is sent exactly once

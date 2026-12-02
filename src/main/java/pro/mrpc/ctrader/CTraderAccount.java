@@ -101,6 +101,9 @@ public final class CTraderAccount implements AutoCloseable {
     private transient volatile List<ProviderAccount> accounts = List.of();
     private transient volatile Duration callTimeout = Duration.ofSeconds(30);
     private transient volatile StreamListener streamReconnecting = (stream, reason) -> { };
+    /** The code of a call on a closed account object. Nothing was sent. */
+    static final String CLIENT_CLOSED = "CLIENT_CLOSED";
+
     private transient volatile boolean closed;
 
     /** A stream without an event for this long is dropped and subscribed again. Changed by tests only. */
@@ -666,9 +669,17 @@ public final class CTraderAccount implements AutoCloseable {
     }
 
     /** Nothing new is sent for a thread that was told to stop: gRPC would send the request first and cancel it then. */
-    private static void refuseIfStopped(String clientRequestId) {
+    private void refuseIfStopped(String clientRequestId) {
         if (Thread.currentThread().isInterrupted()) {
             throw new ApiException("CANCELLED", "The thread was interrupted. Nothing was sent.", Status.Code.CANCELLED, null, clientRequestId, null);
+        }
+        refuseIfClosed(clientRequestId);
+    }
+
+    /** Nothing is sent after close(): gRPC would answer UNAVAILABLE, which looks like a lost answer. */
+    private void refuseIfClosed(String clientRequestId) {
+        if (closed) {
+            throw new ApiException(CLIENT_CLOSED, "CLIENT_CLOSED: the account object was closed. Nothing was sent.", Status.Code.CANCELLED, null, clientRequestId, null);
         }
     }
 
@@ -1180,6 +1191,7 @@ public final class CTraderAccount implements AutoCloseable {
     }
 
     private <S extends AbstractStub<S>, T> T once(S stub, Link link, Duration limit, Function<S, T> call) {
+        refuseIfClosed(null);
         check(link);
         if (stub != connection) {
             used(link.id());
