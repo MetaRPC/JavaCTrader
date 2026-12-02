@@ -118,7 +118,7 @@ Without a key in the code the SDK uses the environment variable `MRPC_API_KEY`. 
 1 = quick start, 2 = streaming, 3 = trading (demo only), 4 = low level. They list your accounts, ask which one to use and refuse live accounts. What happens when you stop them:
 
 - **Ctrl+C:** they stop before the buy, or try once to close what they bought. Then they disconnect. They print a warning if something may still be open.
-- **SIGTERM, `docker stop`:** the same, but the system gives a program only a few seconds. So they warn first, then close and disconnect at the same time, for at most 4 seconds. With a slow broker a position or a connection can stay open.
+- **SIGTERM, `docker stop`:** the same, but the system gives a program only a few seconds. So they warn first, then send the close, and disconnect when it is answered or 2 seconds after it was sent. It takes about 4 seconds. With a slow broker a position or a connection can stay open.
 - **Closing the window on Windows, `kill -9`, Task Manager:** Java gets no chance to do anything. Nothing is closed, there is no warning, and the connection goes on costing money. Use Ctrl+C.
 They read `CTRADER_ACCESS_TOKEN`. Without it they use the browser.
 

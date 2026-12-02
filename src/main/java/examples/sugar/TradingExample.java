@@ -160,7 +160,11 @@ public final class TradingExample {
         Command close = null;
         try {
             Stop.closeIsGoingOut();
-            close = sugar.close(positionId, units);
+            try {
+                close = sugar.close(positionId, units);
+            } finally {
+                Stop.closeIsAnswered();
+            }
             close = service.waitForResult(close);
         } catch (TradeOutcomeUnknownException lost) {
             Stop.finishTheJob();
