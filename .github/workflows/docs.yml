@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - run: pip install mkdocs==1.6.1 mkdocs-material==9.6.23 pymdown-extensions==10.16.1
+      - run: pip install mkdocs==1.6.1 mkdocs-material==9.7.7 pymdown-extensions==10.16.1
       - run: mkdocs build --strict --site-dir site
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
