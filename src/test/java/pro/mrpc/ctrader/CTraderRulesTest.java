@@ -170,6 +170,21 @@ class CTraderRulesTest {
                         }
 
                         @Override
+                        public void orderCancel(CancelOrderRequest r, StreamObserver<Command> o) {
+                            trade("OrderCancel", r.getClientRequestId(), o);
+                        }
+
+                        @Override
+                        public void orderModify(ModifyOrderRequest r, StreamObserver<Command> o) {
+                            trade("OrderModify", r.getClientRequestId(), o);
+                        }
+
+                        @Override
+                        public void positionModify(ModifyPositionRequest r, StreamObserver<Command> o) {
+                            trade("PositionModify", r.getClientRequestId(), o);
+                        }
+
+                        @Override
                         public void getCommand(GetCommandRequest r, StreamObserver<Command> o) {
                             asked.add(accountOf.getOrDefault(header(ID), "none") + " " + r.getOperation() + " " + r.getClientRequestId());
                             Object next = commandAnswers.size() > 1 ? commandAnswers.poll() : commandAnswers.peek();
@@ -241,8 +256,22 @@ class CTraderRulesTest {
         return new BigDecimal(s);
     }
 
-    private static TradeOutcomeUnknownException lost(org.junit.jupiter.api.function.Executable f) {
-        return assertThrows(TradeOutcomeUnknownException.class, f);
+    private TradeOutcomeUnknownException lost(org.junit.jupiter.api.function.Executable f) {
+        Throwable e = assertThrows(Throwable.class, f, () -> received());
+        if (e instanceof TradeOutcomeUnknownException unknown) {
+            return unknown;
+        }
+        Thread.interrupted();
+        throw new AssertionError("not an unknown outcome: " + describe(e), e);
+    }
+
+    /** Everything that is needed to see from the log of a failed test what happened. */
+    private String describe(Throwable e) {
+        return e + (e instanceof ApiException a ? " code=" + a.getCode() + " results=" + a.getResults() : "") + received();
+    }
+
+    private String received() {
+        return " the service received=" + script.trades;
     }
 
     // ---------------------------------------------------------------- one operation, one connection
@@ -941,18 +970,16 @@ class CTraderRulesTest {
         account.connect("A", "g");
         script.positions.add(List.of(position("p1", "12", "buy", "1"), position("p2", "12", "buy", "1"), position("p3", "12", "buy", "1")));
         Thread me = Thread.currentThread();
-        script.onTrade = () -> {
-            if (script.trades.size() == 2) {
-                me.interrupt();
-                CTraderAccount.pause(300);
-            }
-        };
-        ApiException e = assertThrows(ApiException.class, () -> {
-            while (true) { // a bot
-                sugar.closeAll();
-                sugar.buyMarket("EURUSD", d("1"));
-            }
-        });
+        ApiException e;
+        try (CTraderAccount a = cut("PositionClose", 2, Cut.AT_THE_SERVICE, First.THE_CANCEL, INTERRUPT)) {
+            CTraderSugar bot = new CTraderSugar(a);
+            e = lost(() -> {
+                while (true) {
+                    bot.closeAll();
+                    bot.buyMarket("EURUSD", d("1"));
+                }
+            });
+        }
         assertTrue(Thread.interrupted());
         assertTrue(e instanceof TradeOutcomeUnknownException);
         assertEquals(List.of("p1", "p2", "p3"), e.getResults().stream().map(CloseResult::positionId).toList());
@@ -1594,14 +1621,14 @@ class CTraderRulesTest {
     /** The rule itself: "stopped" only when every trade that was sent has a final answer, else "unknown" with the id of one that has not. */
     private void checkStop(ApiException e, int positions, int sent) {
         Thread.interrupted();
-        assertEquals(positions, e.getResults().size(), e + " " + e.getResults());
-        assertEquals(sent, script.trades.size(), script.trades.toString());
+        assertEquals(positions, e.getResults().size(), describe(e));
+        assertEquals(sent, script.trades.size(), describe(e));
         List<CloseResult> open = e.getResults().stream().filter(r -> r.attempted() && !isFinal(r)).toList();
         if (open.isEmpty()) {
-            assertFalse(e instanceof TradeOutcomeUnknownException, e.toString());
+            assertFalse(e instanceof TradeOutcomeUnknownException, describe(e));
             return;
         }
-        assertTrue(e instanceof TradeOutcomeUnknownException, "a trade without a final answer was reported as " + e);
+        assertTrue(e instanceof TradeOutcomeUnknownException, "a trade without a final answer was reported as " + describe(e));
         TradeOutcomeUnknownException unknown = (TradeOutcomeUnknownException) e;
         assertEquals("PositionClose", unknown.getOperation());
         assertEquals(open.get(0).clientRequestId(), unknown.getClientRequestId());
@@ -1708,45 +1735,176 @@ class CTraderRulesTest {
         }
     }
 
-    /** The service keeps the answer to the n-th trade until the client has given up. */
-    private void answerTooLate(int nth, Runnable atTheService) {
-        script.onTrade = () -> {
-            if (script.trades.size() == nth) {
-                java.util.concurrent.CountDownLatch gone = new java.util.concurrent.CountDownLatch(1);
-                io.grpc.Context.current().addListener(c -> gone.countDown(), Runnable::run);
-                atTheService.run();
-                try {
-                    gone.await();
-                } catch (InterruptedException e) {
-                    throw new IllegalStateException(e);
+    /** Where the stop meets the n-th call of a trade. */
+    private enum Cut { BEFORE_IT_LEAVES, AT_THE_SERVICE }
+
+    /** Who is first when the client cancels: its cancel, or the answer that is already on its way. */
+    private enum First { THE_CANCEL, THE_ANSWER }
+
+    /**
+     * An account whose n-th call of a method is cut by a stop. The service keeps its answer until the client's call has ended
+     * ({@code THE_CANCEL}), or the client's cancel does not arrive and the service answers then ({@code THE_ANSWER}). Waiting for the
+     * cancel at the service would not do: the service hears of a cancel before the client's call has ended, so both could come first.
+     */
+    private CTraderAccount cut(String method, int nth, Cut where, First first, java.util.function.Consumer<CTraderAccount> stop) {
+        CTraderAccount[] a = new CTraderAccount[1];
+        Thread caller = Thread.currentThread();
+        java.util.concurrent.CountDownLatch mayAnswer = new java.util.concurrent.CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+        io.grpc.ClientInterceptor interceptor = new io.grpc.ClientInterceptor() {
+            @Override
+            public <Q, A> io.grpc.ClientCall<Q, A> interceptCall(io.grpc.MethodDescriptor<Q, A> m, io.grpc.CallOptions options, io.grpc.Channel next) {
+                io.grpc.ClientCall<Q, A> call = next.newCall(m, options);
+                if (!m.getBareMethodName().equals(method) || calls.incrementAndGet() != nth) {
+                    return call;
                 }
+                return new io.grpc.ForwardingClientCall.SimpleForwardingClientCall<>(call) {
+                    @Override
+                    public void start(Listener<A> listener, io.grpc.Metadata headers) {
+                        if (where == Cut.BEFORE_IT_LEAVES) {
+                            stop.accept(a[0]);
+                        }
+                        super.start(new io.grpc.ForwardingClientCallListener.SimpleForwardingClientCallListener<>(listener) {
+                            @Override
+                            public void onClose(Status status, io.grpc.Metadata trailers) {
+                                mayAnswer.countDown();
+                                super.onClose(status, trailers);
+                            }
+                        }, headers);
+                    }
+
+                    @Override
+                    public void cancel(String message, Throwable cause) {
+                        if (first == First.THE_ANSWER) {
+                            mayAnswer.countDown();
+                        } else {
+                            super.cancel(message, cause);
+                        }
+                    }
+                };
             }
         };
+        script.onTrade = () -> {
+            if (script.trades.size() != nth) {
+                return;
+            }
+            if (where == Cut.AT_THE_SERVICE) {
+                if (stop == INTERRUPT) {
+                    caller.interrupt();
+                } else {
+                    stop.accept(a[0]);
+                }
+            }
+            try {
+                mayAnswer.await();
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+        };
+        a[0] = new CTraderAccount("key-1", null, null, CTraderAccount.configure(InProcessChannelBuilder.forName(serverName).intercept(interceptor)).build());
+        a[0].connect("A", "g");
+        return a[0];
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {1, 2, 3})
-    void aCloseCutBeforeItLeavesIsUnknown(int nth) {
+    @CsvSource({"1,BEFORE_IT_LEAVES", "2,BEFORE_IT_LEAVES", "3,BEFORE_IT_LEAVES", "1,AT_THE_SERVICE", "2,AT_THE_SERVICE", "3,AT_THE_SERVICE"})
+    void aCloseCutByTheStopIsUnknown(int nth, Cut where) {
         threePositions();
-        answerTooLate(nth, () -> { });
-        try (CTraderAccount a = stoppable("PositionClose", nth, Where.BEFORE_IT_LEAVES, INTERRUPT)) {
+        try (CTraderAccount a = cut("PositionClose", nth, where, First.THE_CANCEL, INTERRUPT)) {
             TradeOutcomeUnknownException e = lost(() -> new CTraderSugar(a).closeAll());
-            Thread.interrupted();
-            assertEquals(3, e.getResults().size());
-            assertTrue(e.getResults().get(nth - 1).attempted());
+            assertTrue(Thread.interrupted(), "the stop stays visible");
+            assertEquals(3, e.getResults().size(), describe(e));
+            assertTrue(e.getResults().get(nth - 1).attempted(), describe(e));
+            assertTrue(e.getResults().get(nth - 1).error() instanceof TradeOutcomeUnknownException, describe(e));
             assertEquals(e.getResults().get(nth - 1).clientRequestId(), e.getClientRequestId());
+            for (int i = 0; i < 3; i++) {
+                assertEquals(i < nth, e.getResults().get(i).attempted(), describe(e));
+            }
+            if (where == Cut.AT_THE_SERVICE) {
+                checkStop(e, 3, nth);
+            }
+        }
+    }
+
+    /** The answer wins the race against the cancel: then the result depends on that answer, and only a final one means "stopped". */
+    @ParameterizedTest
+    @CsvSource({"1,COMPLETED", "2,COMPLETED", "3,COMPLETED", "1,REJECTED", "2,EXPIRED_BEFORE_DISPATCH", "1,ACCEPTED", "2,DISPATCHING", "3,SUBMITTED", "1,SUBMITTED",
+            "1,EXECUTION_UNKNOWN", "2,EXECUTION_UNKNOWN", "3,EXECUTION_UNKNOWN"})
+    void aCloseWhoseAnswerBeatsTheCancel(int nth, CommandState answer) {
+        for (Cut where : Cut.values()) {
+            script.trades.clear();
+            script.positions.clear();
+            threePositions();
+            for (int i = 1; i < nth; i++) {
+                script.tradeAnswers.add(state(CommandState.COMPLETED));
+            }
+            script.tradeAnswers.add(state(answer));
+            try (CTraderAccount a = cut("PositionClose", nth, where, First.THE_ANSWER, INTERRUPT)) {
+                ApiException e = assertThrows(ApiException.class, () -> new CTraderSugar(a).closeAll());
+                assertTrue(Thread.interrupted(), "the stop stays visible");
+                checkStop(e, 3, nth);
+                assertEquals(answer, e.getResults().get(nth - 1).command().getState(), describe(e));
+                boolean isFinal = CTraderService.isFinal(e.getResults().get(nth - 1).command());
+                assertEquals(isFinal ? "CANCELLED" : TradeOutcomeUnknownException.OUTCOME_UNKNOWN, e.getCode(), describe(e));
+            }
         }
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {1, 2, 3})
-    void aCloseCutAtTheServiceIsUnknown(int nth) {
+    @CsvSource({"PERMISSION_DENIED", "UNAVAILABLE", "CANCELLED", "UNKNOWN", "INTERNAL", "DEADLINE_EXCEEDED", "ABORTED", "DATA_LOSS"})
+    void aCloseWhoseErrorBeatsTheCancel(Status.Code code) {
         threePositions();
-        answerTooLate(nth, Thread.currentThread()::interrupt);
-        try (CTraderAccount a = stoppable("none", 1, Where.ANSWERED, INTERRUPT)) {
+        script.tradeAnswers.add(Status.fromCode(code).withDescription("SOME_REASON: from the service"));
+        try (CTraderAccount a = cut("PositionClose", 1, Cut.AT_THE_SERVICE, First.THE_ANSWER, INTERRUPT)) {
+            ApiException e = assertThrows(ApiException.class, () -> new CTraderSugar(a).closeAll());
+            assertTrue(Thread.interrupted());
+            checkStop(e, 3, 1);
+            assertTrue(e.getResults().get(0).attempted(), describe(e));
+            // Only a clear refusal is final. An error of the service is not, not even its CANCELLED.
+            assertEquals(code == Status.Code.PERMISSION_DENIED ? "CANCELLED" : TradeOutcomeUnknownException.OUTCOME_UNKNOWN, e.getCode(), describe(e));
+        }
+    }
+
+    @Test
+    void anAccountClosedWhileACloseIsAtTheServiceIsUnknown() {
+        threePositions();
+        try (CTraderAccount a = cut("PositionClose", 2, Cut.AT_THE_SERVICE, First.THE_CANCEL, CTraderAccount::close)) {
             TradeOutcomeUnknownException e = lost(() -> new CTraderSugar(a).closeAll());
-            checkStop(e, 3, nth);
-            assertEquals(e.getResults().get(nth - 1).clientRequestId(), e.getClientRequestId());
+            checkStop(e, 3, 2);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"BEFORE_IT_LEAVES", "AT_THE_SERVICE"})
+    void aMarketOrderCutByTheStopIsUnknown(Cut where) {
+        try (CTraderAccount a = cut("OrderSend", 1, where, First.THE_CANCEL, INTERRUPT)) {
+            TradeOutcomeUnknownException e = lost(() -> new CTraderSugar(a).buyMarketAndWait("EURUSD", d("1")));
+            assertTrue(Thread.interrupted());
+            assertEquals(32, e.getClientRequestId().length());
+            assertEquals("OrderSend", e.getOperation());
+            if (where == Cut.AT_THE_SERVICE) {
+                assertTrue(script.trades.get(0).endsWith(" " + e.getClientRequestId()), describe(e));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"OrderSend,BEFORE_IT_LEAVES", "PositionClose,BEFORE_IT_LEAVES", "OrderCancel,BEFORE_IT_LEAVES", "OrderModify,BEFORE_IT_LEAVES", "PositionModify,BEFORE_IT_LEAVES",
+            "OrderSend,AT_THE_SERVICE", "PositionClose,AT_THE_SERVICE", "OrderCancel,AT_THE_SERVICE", "OrderModify,AT_THE_SERVICE", "PositionModify,AT_THE_SERVICE"})
+    void aSingleTradeCutByTheStopIsUnknown(String method, Cut where) {
+        try (CTraderAccount a = cut(method, 1, where, First.THE_CANCEL, INTERRUPT)) {
+            TradeOutcomeUnknownException e = lost(() -> {
+                switch (method) {
+                    case "OrderSend" -> new CTraderSugar(a).buyMarket("EURUSD", d("1"));
+                    case "PositionClose" -> new CTraderSugar(a).close("p1", d("1"));
+                    case "OrderCancel" -> a.orderCancel(CancelOrderRequest.newBuilder().setOrderId("7").build());
+                    case "OrderModify" -> a.orderModify(ModifyOrderRequest.newBuilder().setOrderId("7").build());
+                    default -> a.positionModify(ModifyPositionRequest.newBuilder().setPositionId("p1").build());
+                }
+            });
+            assertTrue(Thread.interrupted());
+            assertEquals(method, e.getOperation());
+            assertEquals(32, e.getClientRequestId().length());
         }
     }
 
@@ -1756,38 +1914,6 @@ class CTraderRulesTest {
         threePositions();
         try (CTraderAccount a = stoppable("PositionClose", nth, Where.ANSWER_ON_ITS_WAY, INTERRUPT)) {
             checkStop(assertThrows(ApiException.class, () -> new CTraderSugar(a).closeAll()), 3, nth);
-        }
-    }
-
-    @Test
-    void anAccountClosedWhileACloseIsAtTheServiceIsUnknown() {
-        threePositions();
-        CTraderAccount[] closing = new CTraderAccount[1];
-        answerTooLate(2, () -> closing[0].close());
-        try (CTraderAccount a = stoppable("none", 1, Where.ANSWERED, INTERRUPT)) {
-            closing[0] = a;
-            TradeOutcomeUnknownException e = lost(() -> new CTraderSugar(a).closeAll());
-            checkStop(e, 3, 2);
-        }
-    }
-
-    @Test
-    void aMarketOrderCutBeforeItLeavesIsUnknown() {
-        answerTooLate(1, () -> { });
-        try (CTraderAccount a = stoppable("OrderSend", 1, Where.BEFORE_IT_LEAVES, INTERRUPT)) {
-            TradeOutcomeUnknownException e = lost(() -> new CTraderSugar(a).buyMarketAndWait("EURUSD", d("1")));
-            Thread.interrupted();
-            assertEquals(32, e.getClientRequestId().length());
-        }
-    }
-
-    @Test
-    void aMarketOrderCutAtTheServiceIsUnknown() {
-        answerTooLate(1, Thread.currentThread()::interrupt);
-        try (CTraderAccount a = stoppable("none", 1, Where.ANSWERED, INTERRUPT)) {
-            TradeOutcomeUnknownException e = lost(() -> new CTraderSugar(a).buyMarketAndWait("EURUSD", d("1")));
-            Thread.interrupted();
-            assertTrue(script.trades.get(0).endsWith(" " + e.getClientRequestId()));
         }
     }
 
