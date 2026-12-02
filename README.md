@@ -1,0 +1,119 @@
+# JavaCTrader SDK: Java SDK for the MetaRPC CTrader API
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+Read accounts, stream prices and trade on CTrader from any Java app. You talk to the MetaRPC cloud over gRPC, so you run no trading terminal.
+
+> **Demo accounts only for now.** The production service currently accepts CTrader demo accounts, not live ones.
+
+> **Money: an open connection costs money until you disconnect it.** The first hour is the minimum. Ending your program or calling `close()` does **not** stop it. Call `disconnect()` in a `finally` block, as below. [More about billing](docs/billing.md).
+
+## Install
+
+You need Java 17 or newer and Maven. The library is not on Maven Central. Build it and put it in your local Maven repository:
+
+```bash
+git clone https://github.com/MetaRPC/JavaCTrader.git
+cd JavaCTrader
+mvn install
+```
+
+Then add it to your project:
+
+```xml
+<dependency>
+    <groupId>pro.mrpc</groupId>
+    <artifactId>ctrader</artifactId>
+    <version>0.1.0</version>
+</dependency>
+```
+
+Gradle: add `mavenLocal()` to `repositories` and `implementation 'pro.mrpc:ctrader:0.1.0'` to `dependencies`.
+
+## Quick start
+
+```java
+import pro.mrpc.ctrader.*;
+import pro.mrpc.ctrader.api.*;
+import java.util.List;
+import java.util.Scanner;
+
+// Get your API key at https://mrpc.pro/my
+try (CTraderAccount account = new CTraderAccount("your_mrpc_api_key")) {
+    try {
+        // Sign in through your browser (or use authenticateWithTokens if you already have a Spotware access token)
+        CTraderSignIn signIn = account.beginBrowserSignIn();
+        System.out.println(signIn.authorizeUrl());              // open this in your own browser
+        account.completeBrowserSignIn(signIn);
+
+        // Show the accounts and let the user choose
+        List<ProviderAccount> accounts = account.getAccounts();
+        if (accounts.isEmpty()) {
+            System.out.println("This sign-in has no account.");
+            return;
+        }
+        for (int i = 0; i < accounts.size(); i++) {
+            ProviderAccount a = accounts.get(i);
+            System.out.println((i + 1) + ") " + a.getAccountNumber() + " " + a.getName() + (a.getLive() ? " LIVE" : " demo"));
+        }
+        ProviderAccount chosen = accounts.get(new Scanner(System.in).nextInt() - 1);
+        if (chosen.getLive()) {
+            System.out.println("Demo accounts only.");
+            return;
+        }
+        account.connect(chosen.getAccountId());                 // from here on the connection costs money
+
+        AccountSummaryReply summary = account.accountSummary();
+        System.out.println(summary.getBalance().getValue() + " " + summary.getCurrency());
+    } finally {
+        for (String id : account.getConnectionIds()) {
+            account.disconnect(id);                             // stops the cost
+        }
+    }
+}
+```
+
+Without a key in the code the SDK uses the environment variable `MRPC_API_KEY`. Without that it uses the shared `TRIAL` key: about 15 minutes, at most 3 connections per sign-in, connection ids chosen by the service. Never leave a trial trading on its own. `account.isTrial()` tells you.
+
+## Examples
+
+```bash
+./run.sh 1        # Windows: run.bat 1
+```
+
+1 = quick start, 2 = streaming, 3 = trading (demo only), 4 = low level. They list your accounts, ask which one to use, refuse live accounts and always disconnect.
+They read `CTRADER_ACCESS_TOKEN`. Without it they use the browser.
+
+## Three layers
+
+| Class | Use it for |
+| :-- | :-- |
+| `CTraderAccount` | every API call, one method each |
+| `CTraderService` | plain `BigDecimal` values, symbol names, waiting for the result of a trade |
+| `CTraderSugar` | one-line trading: `buyMarketAndWait`, `protect`, `clearProtection`, `close`, `closeAll` |
+
+## Good to know
+
+- **Quantities are units, not lots.** One standard lot of EURUSD is 100000 units.
+- **A missing value means "not available", never zero.** The service layer returns `null` for it.
+- **A trading call is sent exactly once.** If its answer is lost you get `TradeOutcomeUnknownException`. Call `resolveOutcome` and check your positions. Do not send the order again blindly.
+- **SUBMITTED means "sent, result not known yet".** Use `waitForResult`.
+- **COMPLETED means "processing finished", not "fully filled".** Use `buyMarketAndWait` and look at the position it found.
+- A refused trade is not an exception. It is a command with state `REJECTED` and an error code.
+- A command can also come back as `EXECUTION_UNKNOWN`. Use `resolveOutcome` and check your positions.
+- cTrader does not accept a stop loss or take profit on a market order. Open the position, then call `protect`.
+- **A refresh token is used up when you sign in with it.** Sign in with the access token only, or keep `getGrantId()` and use `connect(accountId, grantId)`.
+- One object can connect a second account. The first connection stays open and keeps costing money until you disconnect it. Running operations and streams stay on the account they started on.
+- Reads are retried up to twice when the service is briefly unavailable. Streams subscribe again by themselves.
+- Errors are `ApiException`. Its `getCode()` holds a stable reason such as `TERMINAL_INSTANCE_NOT_FOUND`.
+
+More in [docs/](docs/index.md).
+
+## Links
+
+- REST console: https://ct.mrpc.pro/apiui
+- Portal and API keys: https://mrpc.pro/my
+
+## License
+
+[MIT](LICENSE)
