@@ -1,5 +1,6 @@
 package pro.mrpc.ctrader;
 
+import com.fasterxml.jackson.annotation.JsonValue;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -55,19 +56,19 @@ public final class EventStream implements Iterable<StreamEvent>, Iterator<Stream
     private static final Set<String> TRY_AGAIN = Set.of("RATE_LIMITED", "AUTHORITY_BUSY", "TRADE_HISTORY_OVERFLOW_RESYNCHRONIZE",
             "ACCOUNT_RESYNCHRONIZATION_REQUIRED", "STREAM_ENDED", SILENT);
 
-    private final String name;
-    private final Consumer<StreamObserver<StreamEvent>> opener;
-    private final Owner owner;
-    private final Context.CancellableContext scope = Context.current().withCancellation();
-    private final Object readers = new Object();
-    private final Object news = new Object();
-    private Attempt attempt;
-    private StreamEvent ready;
-    private boolean ended;
-    private long waitMs = FIRST_WAIT_MS;
-    private volatile boolean closed;
-    private volatile int reconnects;
-    private volatile long skipped;
+    private final transient String name;
+    private final transient Consumer<StreamObserver<StreamEvent>> opener;
+    private final transient Owner owner;
+    private final transient Context.CancellableContext scope = Context.current().withCancellation();
+    private final transient Object readers = new Object();
+    private final transient Object news = new Object();
+    private transient Attempt attempt;
+    private transient StreamEvent ready;
+    private transient boolean ended;
+    private transient long waitMs = FIRST_WAIT_MS;
+    private volatile transient boolean closed;
+    private volatile transient int reconnects;
+    private volatile transient long skipped;
 
     EventStream(String name, Consumer<StreamObserver<StreamEvent>> opener, Owner owner) {
         this.name = name;
@@ -246,7 +247,8 @@ public final class EventStream implements Iterable<StreamEvent>, Iterator<Stream
         }
     }
 
-    /** Without the key and the connection. */
+    /** Without the key and the connection. Jackson writes the same. */
+    @JsonValue
     @Override
     public String toString() {
         return "EventStream[" + name + (closed ? ", closed]" : "]");

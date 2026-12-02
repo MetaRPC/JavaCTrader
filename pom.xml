@@ -66,8 +66,21 @@
             <artifactId>gson</artifactId>
             <version>2.14.0</version>
         </dependency>
+        <!-- Only annotations: they keep secrets out of Jackson. Your program does not need this; Java ignores annotations that are not there. -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-annotations</artifactId>
+            <version>2.20</version>
+            <scope>provided</scope>
+        </dependency>
 
         <!-- Tests -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <version>2.20.2</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>

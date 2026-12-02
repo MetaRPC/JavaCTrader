@@ -8,6 +8,10 @@ Signing in gives you a **grant**. A grant can hold several broker accounts. You 
 ## In the browser
 
 ```java
+import pro.mrpc.ctrader.*;
+import pro.mrpc.ctrader.api.ProviderAccount;
+import java.util.List;
+
 CTraderSignIn signIn = account.beginBrowserSignIn();
 System.out.println(signIn.authorizeUrl());
 List<ProviderAccount> accounts = account.completeBrowserSignIn(signIn);
@@ -42,8 +46,13 @@ Show the list and let the user choose. The list can be empty.
 - `account.getConnectionIds()` lists every connection that is still open. Connecting again does not close the earlier one.
 - `account.connectByToken()` checks the connection with that id and opens no new one.
 
-Treat the grant, the connection id and the API key as secrets. Printing an account, service, sugar, stream, sign-in or error never shows them in full. These do show them, so keep them out of logs:
+Treat the grant, the connection id and the API key as secrets.
 
-- the generated messages (`AuthenticationRequest`, `AuthenticationReply`, `ConnectionData`)
-- JSON libraries that write every field of an object, and exceptions you serialise (`getConnectionId()` travels along)
+**Hidden:** `toString()` (so every logger that prints text), Jackson and Gson show no key, no sign-in and no full connection id for the account, service, sugar, stream, sign-in object and errors.
+
+**Not hidden**, so keep them out of logs:
+
+- the generated messages (`AuthenticationRequest` holds the password or tokens, `AuthenticationReply` the grant, `ConnectionData` the connection id): `toString()` and every dump tool show all of it, and the language gives us no way to change that
+- exceptions you serialise with Java: `getConnectionId()` travels along
+- Gson on an exception fails on Java 17 and newer, with or without this SDK; print the exception instead
 - `FINE` logging of `io.grpc`, and the JDK option `jdk.httpclient.HttpClient.log`: both print request headers

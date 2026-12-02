@@ -15,7 +15,7 @@ import pro.mrpc.ctrader.exceptions.TradeOutcomeUnknownException;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.util.List;
+import java.time.Duration;
 
 /**
  * On a DEMO account: opens the smallest market position, waits for the result, finds it, protects it and closes it. It does not start when the
@@ -27,8 +27,8 @@ public final class TradingExample {
 
     private final CTraderSugar sugar;
     private final CTraderService service;
-    private boolean maybeOpen;
-    private String positionId;
+    private volatile boolean maybeOpen;
+    private volatile String positionId;
 
     private TradingExample(CTraderAccount account) {
         sugar = new CTraderSugar(account);
@@ -57,9 +57,11 @@ public final class TradingExample {
         }
         Stop.check();
         maybeOpen = true;
+        Stop.mayBeOpen(() -> positionId == null ? "a position may be open" : "position " + positionId + " may still be open");
         try {
             buyProtectClose(symbol, units);
         } finally {
+            Stop.mayBeOpen(null);
             if (maybeOpen) {
                 Stop.warn((positionId == null ? "a position may be open" : "position " + positionId + " may still be open") + ". Check your account.");
             }
@@ -95,12 +97,7 @@ public final class TradingExample {
         } catch (TradeOutcomeUnknownException lost) {
             System.out.println("buy: " + lost.getMessage());
             Stop.finishTheJob();
-            List<Position> now = service.positions(SYMBOL); // there was none before, so this is ours
-            if (now.size() != 1) {
-                return null;
-            }
-            positionId = now.get(0).getId();
-            close(CTraderAccount.dec(now.get(0).getQuantity()));
+            closeLostBuy(lost, units);
             return null;
         } catch (ApiException e) {
             maybeOpen = false; // refused, or never sent
@@ -114,10 +111,32 @@ public final class TradingExample {
             return null;
         }
         if (!bought.hasPosition()) {
-            System.out.println("no position was found, request id " + buy.getClientRequestId());
+            System.out.println((bought.nothingChanged() ? "no position was found" : "the broker named no position, but something changed on the account")
+                    + ", request id " + buy.getClientRequestId());
             return null;
         }
         return bought;
+    }
+
+    /** After a lost answer only the position id of the order itself counts. A position that only looks like ours may belong to somebody else. */
+    private void closeLostBuy(TradeOutcomeUnknownException lost, BigDecimal units) {
+        Command found = service.resolveOutcome(lost, Duration.ofSeconds(20)); // only asks
+        String id = found == null ? "" : !found.getPositionId().isEmpty() ? found.getPositionId() : found.getConfirmedPosition().getId();
+        if (found != null && (found.getState() == CommandState.REJECTED || found.getState() == CommandState.EXPIRED_BEFORE_DISPATCH)) {
+            maybeOpen = false;
+            System.out.println("The order was refused, nothing was opened.");
+            return;
+        }
+        for (Position p : service.positions(SYMBOL)) {
+            BigDecimal size = CTraderAccount.dec(p.getQuantity());
+            if (!id.isEmpty() && p.getId().equals(id) && size != null && size.compareTo(units) <= 0) {
+                positionId = id;
+                System.out.println("position " + positionId + ": " + size + " of " + units + " units");
+                close(size);
+                return;
+            }
+        }
+        System.out.println("It is not clear which position this order opened. Nothing is closed or changed.");
     }
 
     private void protect(Instrument symbol, Position position) {
@@ -140,7 +159,8 @@ public final class TradingExample {
         Stop.finishTheJob();
         Command close = null;
         try {
-            close = units == null ? sugar.close(positionId) : sugar.close(positionId, units); // null only after a lost buy: then all of it is ours
+            Stop.closeIsGoingOut();
+            close = sugar.close(positionId, units);
             close = service.waitForResult(close);
         } catch (TradeOutcomeUnknownException lost) {
             Stop.finishTheJob();

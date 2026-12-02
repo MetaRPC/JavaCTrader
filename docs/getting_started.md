@@ -10,7 +10,7 @@ cd JavaCTrader
 mvn install
 ```
 
-This puts `pro.mrpc:ctrader:0.1.0` in your local Maven repository. Add it to your project:
+This puts `pro.mrpc:ctrader:0.1.0` in your local Maven repository. Add it to your own project, in another folder (a whole `pom.xml` is in the README; set `maven.compiler.release` to 17 or more):
 
 ```xml
 <dependency>

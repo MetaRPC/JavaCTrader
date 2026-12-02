@@ -6,6 +6,9 @@
     - Call `disconnectAll()` in a `finally` block and in a shutdown hook.
 
 ```java
+import pro.mrpc.ctrader.*;
+import java.util.List;
+
 try (CTraderAccount account = new CTraderAccount("your_mrpc_api_key")) {
     Runtime.getRuntime().addShutdownHook(new Thread(account::disconnectAll));
     try {
@@ -19,12 +22,16 @@ try (CTraderAccount account = new CTraderAccount("your_mrpc_api_key")) {
 }
 ```
 
-`disconnectAll()` closes every connection at the same time and returns the ids that may still be open. It works within about ten seconds (twenty when a `connect` is under way), also when the thread is interrupted. It includes a connection that an earlier run opened, once you used it under the GUID you gave to the constructor. So do not call it in a program that only watches the connection of another program.
+`disconnectAll()` closes every connection at the same time and returns the ids that may still be open. It works also when the thread is interrupted, normally at once. It takes longer in two cases:
+
+- **A `connect` is under way:** it waits for the answer (up to 35 seconds). Stopping your thread does not cancel a `connect` that was sent, because the service could finish it after your disconnect.
+- **A `connect` got no clear answer:** "not found" counts as closed only when it stays like that for 5 seconds.
+ It includes a connection that an earlier run opened, as soon as you sent anything under the GUID you gave to the constructor (a read, a trade, a stream, also one that failed). It counts as closed only when the service says so. So do not call it in a program that only watches the connection of another program.
 
 ## Ctrl+C, SIGTERM and kill
 
-- **Ctrl+C, SIGTERM, `docker stop`:** Java does not run `finally` blocks. Only a shutdown hook runs. That is why the code above has both.
-- **`kill -9`, Task Manager, power loss:** nothing runs. The connection stays open and costs money until you disconnect it by its id, so store `getId()` if you run unattended.
+- **Ctrl+C, SIGTERM, `docker stop`:** Java does not run `finally` blocks. Only a shutdown hook runs. That is why the code above has both. After Ctrl+C the hook has time. Docker kills the program after 10 seconds, finished or not.
+- **Closing the window on Windows, `kill -9`, Task Manager, power loss:** nothing runs, not even the hook. The connection stays open and costs money until you disconnect it by its id, so store `getId()` if you run unattended.
 
 ## Several connections
 

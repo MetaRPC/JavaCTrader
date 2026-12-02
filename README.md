@@ -18,30 +18,61 @@ cd JavaCTrader
 mvn install
 ```
 
-Then add it to your project:
+Then make your own project **in another folder**, with this `pom.xml`:
 
 ```xml
-<dependency>
-    <groupId>pro.mrpc</groupId>
-    <artifactId>ctrader</artifactId>
-    <version>0.1.0</version>
-</dependency>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>my</groupId>
+    <artifactId>my-ctrader-app</artifactId>
+    <version>1.0</version>
+    <properties>
+        <maven.compiler.release>17</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <exec.mainClass>Main</exec.mainClass>
+    </properties>
+    <dependencies>
+        <dependency>
+            <groupId>pro.mrpc</groupId>
+            <artifactId>ctrader</artifactId>
+            <version>0.1.0</version>
+        </dependency>
+    </dependencies>
+</project>
 ```
 
 Gradle: add `mavenLocal()` to `repositories` and `implementation 'pro.mrpc:ctrader:0.1.0'` to `dependencies`.
 
 ## Quick start
 
+Save this as `src/main/java/Main.java` in your project:
+
 ```java
 import pro.mrpc.ctrader.*;
 import pro.mrpc.ctrader.api.*;
+import pro.mrpc.ctrader.exceptions.ApiException;
 import java.util.List;
 import java.util.Scanner;
 
-// Get your API key at https://mrpc.pro/my
-try (CTraderAccount account = new CTraderAccount("your_mrpc_api_key")) {
-    Runtime.getRuntime().addShutdownHook(new Thread(account::disconnectAll));   // Ctrl+C skips finally in Java
-    try {
+public class Main {
+    public static void main(String[] args) {
+        // Get your API key at https://mrpc.pro/my
+        try (CTraderAccount account = new CTraderAccount("your_mrpc_api_key")) {
+            Runtime.getRuntime().addShutdownHook(new Thread(account::disconnectAll));   // Ctrl+C skips finally in Java
+            try {
+                run(account);
+            } catch (ApiException e) {
+                System.out.println(e.getCode() + ": " + e.getMessage());
+            } finally {
+                List<String> open = account.disconnectAll();    // stops the cost
+                if (!open.isEmpty()) {
+                    System.out.println("WARNING: still open and costing money: " + open);
+                }
+            }
+        }
+    }
+
+    static void run(CTraderAccount account) {
         // Sign in through your browser (or use authenticateWithTokens if you already have a Spotware access token)
         CTraderSignIn signIn = account.beginBrowserSignIn();
         System.out.println(signIn.authorizeUrl());              // open this in your own browser
@@ -66,13 +97,14 @@ try (CTraderAccount account = new CTraderAccount("your_mrpc_api_key")) {
 
         AccountSummaryReply summary = account.accountSummary();
         System.out.println(summary.getBalance().getValue() + " " + summary.getCurrency());
-    } finally {
-        List<String> open = account.disconnectAll();            // stops the cost
-        if (!open.isEmpty()) {
-            System.out.println("WARNING: still open and costing money: " + open);
-        }
     }
 }
+```
+
+Run it:
+
+```bash
+mvn compile exec:java
 ```
 
 Without a key in the code the SDK uses the environment variable `MRPC_API_KEY`. Without that it uses the shared `TRIAL` key: about 15 minutes, at most 3 connections per sign-in, connection ids chosen by the service. Never leave a trial trading on its own. `account.isTrial()` tells you.
@@ -83,7 +115,11 @@ Without a key in the code the SDK uses the environment variable `MRPC_API_KEY`. 
 ./run.sh 1        # Windows: run.bat 1
 ```
 
-1 = quick start, 2 = streaming, 3 = trading (demo only), 4 = low level. They list your accounts, ask which one to use and refuse live accounts. When you press Ctrl+C they stop before the buy, or try once to close what they bought, then disconnect and warn you if something may still be open. Killing the program (`kill -9`, Task Manager) cannot be caught: nothing is closed then.
+1 = quick start, 2 = streaming, 3 = trading (demo only), 4 = low level. They list your accounts, ask which one to use and refuse live accounts. What happens when you stop them:
+
+- **Ctrl+C:** they stop before the buy, or try once to close what they bought. Then they disconnect. They print a warning if something may still be open.
+- **SIGTERM, `docker stop`:** the same, but the system gives a program only a few seconds. So they warn first, then close and disconnect at the same time, for at most 4 seconds. With a slow broker a position or a connection can stay open.
+- **Closing the window on Windows, `kill -9`, Task Manager:** Java gets no chance to do anything. Nothing is closed, there is no warning, and the connection goes on costing money. Use Ctrl+C.
 They read `CTRADER_ACCESS_TOKEN`. Without it they use the browser.
 
 ## Three layers
@@ -100,8 +136,8 @@ They read `CTRADER_ACCESS_TOKEN`. Without it they use the browser.
 - **A missing value means "not available", never zero.** The service layer returns `null` for it.
 - **A trading call is sent exactly once.** If its answer is lost you get `TradeOutcomeUnknownException`. Call `resolveOutcome` and check your positions. Do not send the order again blindly.
 - **SUBMITTED means "sent, result not known yet".** Use `waitForResult`.
-- **COMPLETED means "processing finished", not "fully filled".** Use `buyMarketAndWait` and look at the position it found.
-- **On an account that merges positions (netting) your order can change an older position.** `buyMarketAndWait` tells you (`existedBefore()`). Then close only `opened()` units, and leave its stop loss alone.
+- **COMPLETED means "processing finished", not "fully filled".** Use `buyMarketAndWait` and look at the position. It gives you only the position the broker names for your order. Positions that only look right are in `candidates()`: do not close them, they can belong to another program.
+- **On an account that merges positions (netting) your order can change an older position.** `buyMarketAndWait` tells you (`existedBefore()`, `olderChanged()`). Then close only `opened()` units, and leave its stop loss alone.
 - **Interrupting the thread stops you for real.** Nothing new is sent on an interrupted thread. A wait that you stop throws `TradeOutcomeUnknownException` with everything known so far.
 - A refused trade is not an exception. It is a command with state `REJECTED` and an error code.
 - A command can also come back as `EXECUTION_UNKNOWN`. Use `resolveOutcome` and check your positions.

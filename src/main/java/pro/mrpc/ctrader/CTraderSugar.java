@@ -1,5 +1,6 @@
 package pro.mrpc.ctrader;
 
+import com.fasterxml.jackson.annotation.JsonValue;
 import io.grpc.Status;
 import pro.mrpc.ctrader.api.ClosePositionRequest;
 import pro.mrpc.ctrader.api.Command;
@@ -19,7 +20,7 @@ import static pro.mrpc.ctrader.CTraderAccount.dec;
 /** Top layer: one-line trading helpers. Quantities are UNITS, not lots. Every trading call is sent exactly once. */
 public final class CTraderSugar {
 
-    private final CTraderService service;
+    private final transient CTraderService service;
 
     public CTraderSugar(CTraderService service) {
         this.service = Objects.requireNonNull(service, "service");
@@ -29,7 +30,8 @@ public final class CTraderSugar {
         this(new CTraderService(account));
     }
 
-    /** Without the key and the connection. */
+    /** Without the key and the connection. Jackson writes the same. */
+    @JsonValue
     @Override
     public String toString() {
         return "CTraderSugar[" + service + "]";

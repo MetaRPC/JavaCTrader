@@ -4,6 +4,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import com.fasterxml.jackson.annotation.JsonValue;
 import io.grpc.Context;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
@@ -30,9 +31,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -75,37 +78,39 @@ public final class CTraderAccount implements AutoCloseable {
     private static final Duration LONGEST_CALL = Duration.ofHours(1);
     private static final Duration LONGEST_WAIT = Duration.ofHours(24);
     private static final Duration DISCONNECT_LIMIT = Duration.ofSeconds(10);
+    private static final Duration LONGEST_CONNECT_WAIT = Duration.ofSeconds(35);
+    private static final long NOT_FOUND_PAUSE_MS = 250;
     private static final int REMEMBERED_TRADES = 10_000;
     private static final int MAX_MESSAGE_BYTES = 100 * 1024 * 1024;
 
-    private final String grpcServer;
-    private final String apiKey;
-    private final String chosenId;
-    private final ManagedChannel channel;
-    private final AuthenticationGrpc.AuthenticationBlockingStub auth;
-    private final ConnectionGrpc.ConnectionBlockingStub connection;
-    private final AccountHelperGrpc.AccountHelperBlockingStub account;
-    private final MarketInfoGrpc.MarketInfoBlockingStub market;
-    private final TradingHelperGrpc.TradingHelperBlockingStub trading;
-    private final QuoteHistoryGrpc.QuoteHistoryBlockingStub history;
-    private final SubscriptionServiceGrpc.SubscriptionServiceStub streams;
-    private final CapabilitiesGrpc.CapabilitiesBlockingStub capabilities;
+    private final transient String grpcServer;
+    private final transient String apiKey;
+    private final transient String chosenId;
+    private final transient ManagedChannel channel;
+    private final transient AuthenticationGrpc.AuthenticationBlockingStub auth;
+    private final transient ConnectionGrpc.ConnectionBlockingStub connection;
+    private final transient AccountHelperGrpc.AccountHelperBlockingStub account;
+    private final transient MarketInfoGrpc.MarketInfoBlockingStub market;
+    private final transient TradingHelperGrpc.TradingHelperBlockingStub trading;
+    private final transient QuoteHistoryGrpc.QuoteHistoryBlockingStub history;
+    private final transient SubscriptionServiceGrpc.SubscriptionServiceStub streams;
+    private final transient CapabilitiesGrpc.CapabilitiesBlockingStub capabilities;
 
-    private volatile String id;
-    private volatile String grantId = "";
-    private volatile List<ProviderAccount> accounts = List.of();
-    private volatile Duration callTimeout = Duration.ofSeconds(30);
-    private volatile StreamListener streamReconnecting = (stream, reason) -> { };
-    private volatile boolean closed;
+    private transient volatile String id;
+    private transient volatile String grantId = "";
+    private transient volatile List<ProviderAccount> accounts = List.of();
+    private transient volatile Duration callTimeout = Duration.ofSeconds(30);
+    private transient volatile StreamListener streamReconnecting = (stream, reason) -> { };
+    private transient volatile boolean closed;
 
     /** A stream without an event for this long is dropped and subscribed again. Changed by tests only. */
-    volatile Duration streamSilence = Duration.ofSeconds(45);
+    transient volatile Duration streamSilence = Duration.ofSeconds(45);
 
-    private final Set<String> connectionIds = Collections.synchronizedSet(new LinkedHashSet<>());
+    private final transient Set<String> connectionIds = Collections.synchronizedSet(new LinkedHashSet<>());
     /** Connection ids of Connect calls that lost their answer, by grant and account: repeating the call with the same id opens no second one. */
-    private final Map<String, String> lostConnects = new ConcurrentHashMap<>();
+    private final transient Map<String, String> lostConnects = new ConcurrentHashMap<>();
     /** Where each trade was sent: operation and request id, then connection. The same request id may be used on several connections. */
-    private final Map<String, Map<String, Sent>> sent = new LinkedHashMap<>() {
+    private final transient Map<String, Map<String, Sent>> sent = new LinkedHashMap<>() {
         private static final long serialVersionUID = 1L;
 
         @Override
@@ -114,7 +119,7 @@ public final class CTraderAccount implements AutoCloseable {
         }
     };
     /** Which account each connection id belongs to right now. */
-    private final Map<String, Binding> bindings = new HashMap<>();
+    private final transient Map<String, Binding> bindings = new HashMap<>();
 
     /** A trade that was sent: whether it is an order that rests until the price is reached (null: not known), and the answers it got. */
     private static final class Sent {
@@ -130,12 +135,22 @@ public final class CTraderAccount implements AutoCloseable {
         boolean doubt; // a Connect to another account got no clear answer
     }
 
-    private int connectsUnderWay; // guarded by bindings
-    private final Object oneConnect = new Object();
+    /** Connect calls that were sent and have no answer yet, by id. Guarded by bindings. */
+    private final transient Set<String> connecting = new HashSet<>();
+    /** Ids of Connect calls without a clear answer: they may still open, so "not found" is not believed at once. */
+    private final transient Set<String> unclear = ConcurrentHashMap.newKeySet();
+    /** How long "not found" must last after an unclear Connect. Changed by tests only. */
+    transient volatile Duration notFoundWait = Duration.ofSeconds(5);
+
+    /** One Connect under way. The caller may stop waiting for it; the call itself goes on. Guarded by bindings. */
+    private static final class Attempt {
+        boolean answered;
+        boolean abandoned;
+    }
 
     /** Where the browser sign-in talks to, and how long it waits between two questions. Changed by tests only. */
-    String restBase;
-    Duration signInPoll = Duration.ofSeconds(2);
+    transient String restBase;
+    transient Duration signInPoll = Duration.ofSeconds(2);
 
     /** API key from MRPC_API_KEY (else TRIAL), production endpoint. No network call is made. */
     public CTraderAccount() {
@@ -172,7 +187,7 @@ public final class CTraderAccount implements AutoCloseable {
         if (id != null && !id.isEmpty() && !GUID.matcher(id).matches()) {
             throw new IllegalArgumentException("The connection id must be a GUID.");
         }
-        this.id = id == null ? "" : id;
+        this.id = id == null ? "" : canonical(id);
         this.chosenId = this.id;
         this.restBase = (plaintext ? "http://" : "https://") + this.grpcServer;
         NettyChannelBuilder builder = NettyChannelBuilder.forTarget(this.grpcServer);
@@ -259,7 +274,7 @@ public final class CTraderAccount implements AutoCloseable {
     }
 
     /**
-     * All connections this object opened, or used under the id you gave it, and did not disconnect, oldest first. Connecting again does not close the earlier connection: each
+     * All connections this object opened, or sent anything on under the id you gave it, and did not disconnect, oldest first. Connecting again does not close the earlier connection: each
      * stays open, and costs money, until {@link #disconnect(String)}. A Connect that lost its answer is in the list too, because it may be open.
      */
     public List<String> getConnectionIds() {
@@ -479,29 +494,60 @@ public final class CTraderAccount implements AutoCloseable {
     public ConnectionData connect(String accountId, String grantId) {
         needId(accountId, "account");
         refuseIfStopped(null);
-        synchronized (bindings) {
-            connectsUnderWay++;
-        }
-        try {
-            if (chosenId.isEmpty()) {
-                return connectNow(accountId, grantId);
-            }
-            synchronized (oneConnect) { // always the same id: one at a time
-                return connectNow(accountId, grantId);
-            }
-        } finally {
-            synchronized (bindings) {
-                connectsUnderWay--;
-                bindings.notifyAll();
-            }
-        }
-    }
-
-    private ConnectionData connectNow(String accountId, String grantId) {
         String grant = grantId != null ? grantId : this.grantId;
         String key = grant + "\n" + accountId;
         String earlier = chosenId.isEmpty() ? lostConnects.remove(key) : null;
         String wanted = !chosenId.isEmpty() ? chosenId : earlier != null ? earlier : UUID.randomUUID().toString();
+        synchronized (bindings) {
+            try {
+                while (connecting.contains(wanted)) { // an earlier one with this id that somebody stopped waiting for
+                    bindings.wait();
+                }
+            } catch (InterruptedException e) {
+                if (earlier != null) {
+                    lostConnects.put(key, earlier);
+                }
+                throw interrupted(e);
+            }
+            connecting.add(wanted);
+        }
+        // On its own thread: a stop of the caller must not cancel a Connect that was sent. The service could finish it all the same, after a
+        // Disconnect that came too early, and the connection would stay open and cost money.
+        Attempt attempt = new Attempt();
+        FutureTask<ConnectionData> call = new FutureTask<>(Context.ROOT.wrap(() -> {
+            try {
+                return connectNow(accountId, grant, key, earlier, wanted, attempt);
+            } finally {
+                synchronized (bindings) {
+                    connecting.remove(wanted);
+                    bindings.notifyAll();
+                }
+            }
+        }));
+        Thread worker = new Thread(call, "mrpc-ctrader-connect");
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            return call.get();
+        } catch (InterruptedException e) {
+            synchronized (bindings) {
+                attempt.abandoned = !attempt.answered;
+                if (attempt.abandoned && chosenId.isEmpty() && !isTrial()) {
+                    lostConnects.put(key, wanted);
+                }
+            }
+            Thread.currentThread().interrupt();
+            throw new ApiException("CANCELLED", "The thread was interrupted during Connect. The connection may be open and cost money: disconnect it.", Status.Code.CANCELLED, e,
+                    null, isTrial() ? null : wanted);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof ApiException refused) {
+                throw refused;
+            }
+            throw new ApiException("INTERNAL", "Connect failed: " + e.getCause(), Status.Code.INTERNAL, e.getCause(), null, isTrial() ? null : wanted);
+        }
+    }
+
+    private ConnectionData connectNow(String accountId, String grant, String key, String earlier, String wanted, Attempt attempt) {
         // In the list before it is sent: from then on it may be open and cost money. A trial gets its id from the service.
         boolean added = !isTrial() && connectionIds.add(wanted);
         ConnectRequest request = ConnectRequest.newBuilder().setGrantId(grant).setAccountId(accountId).build();
@@ -510,6 +556,7 @@ public final class CTraderAccount implements AutoCloseable {
         bindConnecting(wanted, accountId);
         try {
             data = timed(withHeaders(connection, wanted), callTimeout).withInterceptors(answer).connect(request).getData();
+            data = data.toBuilder().setId(canonical(data.getId())).build();
             if (data.getId().isEmpty()) {
                 throw Status.UNKNOWN.withDescription("The answer was empty.").asRuntimeException();
             }
@@ -518,20 +565,30 @@ public final class CTraderAccount implements AutoCloseable {
             connectSoon();
             ApiException failed = ApiException.from(e, null, isTrial() ? null : wanted);
             boolean refused = answer.isRefusal(e.getStatus());
+            if (!refused && !isTrial()) {
+                unclear.add(wanted);
+            }
             bindFailed(wanted, accountId, refused);
-            if (refused) {
-                if (added) {
-                    connectionIds.remove(wanted); // only what this call put there: an earlier connection with this id may be open
+            synchronized (bindings) {
+                attempt.answered = true;
+                if (refused) {
+                    if (added && !unclear.contains(wanted)) {
+                        connectionIds.remove(wanted); // only what this call put there: an earlier connection with this id may be open
+                    }
+                    if (attempt.abandoned) {
+                        lostConnects.remove(key, wanted);
+                    }
+                    if (earlier != null && !failed.getCode().startsWith("CONNECTION_ID_")) {
+                        lostConnects.put(key, earlier); // this refusal says nothing about the earlier call
+                    }
+                } else if (chosenId.isEmpty() && !isTrial()) {
+                    lostConnects.put(key, wanted);
                 }
-                if (earlier != null && !failed.getCode().startsWith("CONNECTION_ID_")) {
-                    lostConnects.put(key, earlier); // this refusal says nothing about the earlier call
-                }
-            } else if (chosenId.isEmpty() && !isTrial()) {
-                lostConnects.put(key, wanted);
             }
             throw failed;
         }
         connectionIds.add(data.getId());
+        unclear.remove(data.getId());
         if (added && !data.getId().equals(wanted)) {
             connectionIds.remove(wanted);
         }
@@ -539,8 +596,11 @@ public final class CTraderAccount implements AutoCloseable {
             bindings.get(wanted).connecting = null;
             bind(data.getId(), accountId);
             bindings.get(data.getId()).connects++;
-            this.grantId = grant;
-            id = data.getId();
+            attempt.answered = true;
+            if (!attempt.abandoned) { // else the caller was told that it did not work: the current connection stays as it is
+                this.grantId = grant;
+                id = data.getId();
+            }
         }
         return data;
     }
@@ -615,6 +675,7 @@ public final class CTraderAccount implements AutoCloseable {
     /** Checks the connection named by {@link #getId()} without opening a new one. {@link #disconnectAll()} closes it too. */
     public ConnectionReply connectByToken() {
         Link link = link();
+        used(link.id());
         ConnectionReply reply = read(connection, Link.unchecked(link.id()), s -> s.connectByToken(NOTHING));
         ConnectionData data = reply.getData();
         connectionIds.add(link.id());
@@ -645,6 +706,7 @@ public final class CTraderAccount implements AutoCloseable {
             request.setForceReconnection(true);
         }
         Link link = link();
+        used(link.id());
         ReconnectReply reply = once(connection, link, s -> s.reconnect(request.build()));
         connectionIds.add(link.id());
         return reply;
@@ -656,13 +718,19 @@ public final class CTraderAccount implements AutoCloseable {
     }
 
     /**
-     * Closes one connection of {@link #getConnectionIds()}. Open positions and orders stay at the broker. It works within ten seconds also when
-     * the calling thread is interrupted.
+     * Closes one connection of {@link #getConnectionIds()}. Open positions and orders stay at the broker. It works also when the
+     * calling thread is interrupted. It waits for a Connect with this id that is under way, and after a Connect without a clear answer it
+     * believes "not found" only when that lasts 5 seconds.
      */
-    public void disconnect(String connectionId) {
-        needConnectionId(connectionId);
-        if (finish(start(() -> disconnectNow(connectionId)), System.nanoTime() + DISCONNECT_LIMIT.toNanos() + TimeUnit.SECONDS.toNanos(1))) {
-            Thread.currentThread().interrupt();
+    public void disconnect(String anyId) {
+        String connectionId = needConnectionId(anyId);
+        boolean interrupted = waitForConnects(connectionId);
+        try {
+            interrupted |= finish(start(() -> disconnectNow(connectionId)), disconnectUntil());
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -673,13 +741,13 @@ public final class CTraderAccount implements AutoCloseable {
      * @return the ids that could not be closed; empty when all are closed. They may still be open and cost money.
      */
     public List<String> disconnectAll() {
-        boolean interrupted = waitForConnects();
+        boolean interrupted = waitForConnects(null);
         List<String> failed = new ArrayList<>();
         Map<String, FutureTask<Void>> all = new LinkedHashMap<>();
         for (String connectionId : getConnectionIds()) {
             all.put(connectionId, start(() -> disconnectNow(connectionId))); // all at once: one that hangs must not use up the time of the others
         }
-        long until = System.nanoTime() + DISCONNECT_LIMIT.toNanos() + TimeUnit.SECONDS.toNanos(1);
+        long until = disconnectUntil();
         for (Map.Entry<String, FutureTask<Void>> one : all.entrySet()) {
             try {
                 interrupted |= finish(one.getValue(), until);
@@ -696,12 +764,18 @@ public final class CTraderAccount implements AutoCloseable {
         return failed;
     }
 
-    /** A Connect that is under way on another thread would be open after this. So wait for it, not longer than a Disconnect may take. */
-    private boolean waitForConnects() {
+    /**
+     * A Disconnect must not overtake a Connect: it would find nothing, and the Connect would open the connection after it. So wait until the
+     * Connect is answered, whoever stopped waiting for it. It ends by its own time limit.
+     *
+     * @param connectionId only this one, or null for all
+     * @return true when the waiting thread was interrupted; the wait goes on all the same
+     */
+    private boolean waitForConnects(String connectionId) {
         boolean interrupted = false;
-        long until = System.nanoTime() + DISCONNECT_LIMIT.toNanos();
+        long until = System.nanoTime() + LONGEST_CONNECT_WAIT.toNanos();
         synchronized (bindings) {
-            while (connectsUnderWay > 0 && until - System.nanoTime() > 0) {
+            while ((connectionId == null ? !connecting.isEmpty() : connecting.contains(connectionId)) && until - System.nanoTime() > 0) {
                 try {
                     bindings.wait(Math.max(1, TimeUnit.NANOSECONDS.toMillis(until - System.nanoTime())));
                 } catch (InterruptedException e) {
@@ -712,21 +786,45 @@ public final class CTraderAccount implements AutoCloseable {
         return interrupted;
     }
 
+    /** One call, the time "not found" must last, and a little more. */
+    private long disconnectUntil() {
+        return System.nanoTime() + DISCONNECT_LIMIT.plus(notFoundWait).plusSeconds(2).toNanos();
+    }
+
     private void disconnectNow(String connectionId) {
-        try {
-            once(connection, Link.unchecked(connectionId), DISCONNECT_LIMIT, s -> s.disconnect(NOTHING));
-        } catch (ApiException e) {
-            boolean gone = e.getCode().equals("TERMINAL_INSTANCE_NOT_FOUND");
-            if (gone) {
+        long notFoundSince = 0;
+        while (true) {
+            synchronized (bindings) {
+                if (connecting.contains(connectionId)) {
+                    throw new ApiException("DEADLINE_EXCEEDED", "A Connect with this id is still under way. Disconnect again later.", Status.Code.DEADLINE_EXCEEDED, null, null, connectionId);
+                }
+            }
+            try {
+                once(connection, Link.unchecked(connectionId), DISCONNECT_LIMIT, s -> s.disconnect(NOTHING));
+                unclear.remove(connectionId);
+                unbind(connectionId);
                 connectionIds.remove(connectionId);
+                return;
+            } catch (ApiException e) {
+                boolean gone = e.getCode().equals("TERMINAL_INSTANCE_NOT_FOUND");
+                if (gone && unclear.contains(connectionId)) {
+                    // A Connect without a clear answer may still open it. Closed only when it stays like this.
+                    notFoundSince = notFoundSince == 0 ? System.nanoTime() : notFoundSince;
+                    if (System.nanoTime() - notFoundSince < notFoundWait.toNanos()) {
+                        pause(NOT_FOUND_PAUSE_MS);
+                        continue;
+                    }
+                }
+                if (gone) {
+                    unclear.remove(connectionId);
+                    connectionIds.remove(connectionId);
+                }
+                if (gone || !e.hasReason()) {
+                    unbind(connectionId); // it is closed, or it may be
+                }
+                throw e;
             }
-            if (gone || !e.hasReason()) {
-                unbind(connectionId); // it is closed, or it may be
-            }
-            throw e;
         }
-        unbind(connectionId);
-        connectionIds.remove(connectionId);
     }
 
     /** Starts a call on its own thread, so that neither an interrupt nor a cancelled gRPC context of the caller can stop it. */
@@ -848,10 +946,8 @@ public final class CTraderAccount implements AutoCloseable {
     }
 
     /** The stored state of a trading command on the connection it was sent on. The service keeps commands per connection. */
-    public Command getCommand(String operation, String clientRequestId, String connectionId) {
-        if (!connectionId.isEmpty()) {
-            needConnectionId(connectionId);
-        }
+    public Command getCommand(String operation, String clientRequestId, String anyId) {
+        String connectionId = anyId.isEmpty() ? anyId : needConnectionId(anyId);
         GetCommandRequest request = GetCommandRequest.newBuilder().setOperation(operation).setClientRequestId(clientRequestId).build();
         Command answer = read(trading, Link.unchecked(connectionId), s -> s.getCommand(request));
         remember(operation, clientRequestId, connectionId, null, answer);
@@ -862,6 +958,7 @@ public final class CTraderAccount implements AutoCloseable {
     Command askCommand(String operation, String clientRequestId, String connectionId, Duration limit) {
         GetCommandRequest request = GetCommandRequest.newBuilder().setOperation(operation).setClientRequestId(clientRequestId).build();
         ServerAnswer server = new ServerAnswer();
+        used(connectionId);
         Command answer;
         try {
             answer = timed(withHeaders(trading, connectionId), limit).withInterceptors(server).getCommand(request);
@@ -986,6 +1083,7 @@ public final class CTraderAccount implements AutoCloseable {
         Link link = link();
         return new EventStream(name, observer -> {
             check(link);
+            used(link.id());
             subscribe.accept(withHeaders(streams, link.id()), observer);
         }, new EventStream.Owner() {
             @Override
@@ -1041,12 +1139,22 @@ public final class CTraderAccount implements AutoCloseable {
         }
     }
 
+    /** The one spelling of a GUID, the one the service uses: lower case with dashes. Two spellings of one id must not look like two connections. */
+    static String canonical(String connectionId) {
+        if (!GUID.matcher(connectionId).matches()) {
+            return connectionId;
+        }
+        String hex = connectionId.replace("-", "").toLowerCase(Locale.ROOT);
+        return hex.substring(0, 8) + "-" + hex.substring(8, 12) + "-" + hex.substring(12, 16) + "-" + hex.substring(16, 20) + "-" + hex.substring(20);
+    }
+
     /** A line break (an id read from a file) would make gRPC drop the id without a word, and the service would answer about nothing. */
-    static void needConnectionId(String connectionId) {
+    static String needConnectionId(String connectionId) {
         needId(connectionId, "connection");
         if (!connectionId.chars().allMatch(c -> c > 0x20 && c < 0x7f)) {
             throw new IllegalArgumentException("The connection id has a space, a line break or another character that cannot be sent.");
         }
+        return canonical(connectionId);
     }
 
     private <S extends AbstractStub<S>> S withHeaders(S stub, String connectionId) {
@@ -1073,20 +1181,35 @@ public final class CTraderAccount implements AutoCloseable {
 
     private <S extends AbstractStub<S>, T> T once(S stub, Link link, Duration limit, Function<S, T> call) {
         check(link);
+        if (stub != connection) {
+            used(link.id());
+        }
         try {
-            T answer = call.apply(timed(withHeaders(stub, link.id()), limit));
-            used(stub, link.id());
-            return answer;
+            return call.apply(timed(withHeaders(stub, link.id()), limit));
         } catch (StatusRuntimeException e) {
             connectSoon();
-            throw ApiException.from(e);
+            ApiException failed = ApiException.from(e);
+            notFound(failed, link.id());
+            throw failed;
         }
     }
 
-    /** A connection that you named and that answers is open and costs money, also when another run of the program opened it. */
-    private void used(AbstractStub<?> stub, String connectionId) {
-        if (!chosenId.isEmpty() && connectionId.equals(chosenId) && (stub == account || stub == market || stub == history)) {
+    /** A connection that you named may be open and cost money as soon as anything is sent with it: another run of the program may have opened it. */
+    private void used(String connectionId) {
+        if (!chosenId.isEmpty() && connectionId.equals(chosenId)) {
             connectionIds.add(connectionId);
+        }
+    }
+
+    /** The service says that the connection you named does not exist. Not believed here while a Connect may still open it. */
+    private void notFound(ApiException e, String connectionId) {
+        if (!e.getCode().equals("TERMINAL_INSTANCE_NOT_FOUND") || !connectionId.equals(chosenId) || unclear.contains(connectionId)) {
+            return;
+        }
+        synchronized (bindings) {
+            if (!connecting.contains(connectionId)) {
+                connectionIds.remove(connectionId);
+            }
         }
     }
 
@@ -1119,6 +1242,7 @@ public final class CTraderAccount implements AutoCloseable {
         check(link);
         String connectionId = link.id();
         remember(operation, clientRequestId, connectionId, resting, null);
+        used(connectionId);
         ServerAnswer answer = new ServerAnswer();
         Command command;
         try {
@@ -1126,7 +1250,9 @@ public final class CTraderAccount implements AutoCloseable {
         } catch (StatusRuntimeException e) {
             connectSoon();
             if (answer.isRefusal(e.getStatus())) {
-                throw ApiException.from(e, clientRequestId, connectionId);
+                ApiException refused = ApiException.from(e, clientRequestId, connectionId);
+                notFound(refused, connectionId);
+                throw refused;
             }
             throw new TradeOutcomeUnknownException(operation, clientRequestId, connectionId, e);
         } catch (RuntimeException e) {
@@ -1137,9 +1263,6 @@ public final class CTraderAccount implements AutoCloseable {
                     Status.UNKNOWN.withDescription("The answer was empty.").asRuntimeException());
         }
         remember(operation, clientRequestId, connectionId, null, command);
-        if (!chosenId.isEmpty() && connectionId.equals(chosenId)) {
-            connectionIds.add(connectionId);
-        }
         return command;
     }
 
@@ -1147,7 +1270,8 @@ public final class CTraderAccount implements AutoCloseable {
         return closed;
     }
 
-    /** Without the key; the connection id only in part. */
+    /** Without the key; the connection id only in part. Jackson writes the same. */
+    @JsonValue
     @Override
     public String toString() {
         return "CTraderAccount[" + grpcServer + ", connection " + Link.shortId(id) + (closed ? ", closed]" : "]");
@@ -1170,6 +1294,19 @@ public final class CTraderAccount implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
-        channel.shutdownNow();
+        synchronized (bindings) {
+            if (connecting.isEmpty()) {
+                channel.shutdownNow();
+                return;
+            }
+        }
+        // A Connect that was sent is not cancelled. Nothing new can start, and the channel goes when the Connect is answered.
+        channel.shutdown();
+        Thread last = new Thread(() -> {
+            waitForConnects(null);
+            channel.shutdownNow();
+        }, "mrpc-ctrader-close");
+        last.setDaemon(true);
+        last.start();
     }
 }

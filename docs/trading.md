@@ -3,6 +3,12 @@
 ## The safe way, step by step
 
 ```java
+import pro.mrpc.ctrader.*;
+import pro.mrpc.ctrader.api.*;
+import pro.mrpc.ctrader.exceptions.*;
+import java.math.BigDecimal;
+import java.time.Duration;
+
 CTraderSugar sugar = new CTraderSugar(account);
 CTraderService service = sugar.getService();
 
@@ -14,7 +20,10 @@ if (!service.positions("EURUSD").isEmpty()) {
 // 2. Send once, wait for the result, find the position. Units, not lots.
 MarketResult bought = sugar.buyMarketAndWait("EURUSD", new BigDecimal("1000"));
 if (!bought.hasPosition()) {
-    System.out.println("WARNING: no position found, but one may be open. State " + bought.command().getState());
+    // The broker named no position for this order. Positions that only look right are in candidates(): never close one of them,
+    // it can belong to another program.
+    System.out.println("WARNING: a position may be open. State " + bought.command().getState() + ", changed: " + bought.candidates()
+            + (bought.olderChanged() ? ", an older position is gone or smaller" : ""));
     return;
 }
 System.out.println("opened " + bought.opened() + " units");      // can be less than you asked for; null = cannot tell
@@ -61,7 +70,10 @@ There an order does not open a position of its own. It makes an older one bigger
 | :-- | :-- |
 | `isNew()` | the position holds only the units of this order |
 | `existedBefore()` | it holds older units too |
-| `opened()` | units this order added. `null` = cannot tell, for example when the order went against the older position |
+| `opened()` | units this order added. `null` = cannot tell: the order went against the older position, or more is there than you ordered |
+| `olderChanged()` | an older position of the symbol is gone or smaller. It is not known whether this order did that |
+| `candidates()` | without a position named by the broker: what is new or changed. One of them may be yours, or none |
+| `nothingChanged()` | nothing of all this: no position, no candidate, no older position that changed |
 
 `close(positionId)` closes all of it, the older units too. Use `close(positionId, opened)`. When `opened()` is `null`, stop and check the account: `close(positionId, null)` is refused.
 

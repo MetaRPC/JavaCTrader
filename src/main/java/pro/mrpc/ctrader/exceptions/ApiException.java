@@ -1,5 +1,7 @@
 package pro.mrpc.ctrader.exceptions;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIncludeProperties;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import pro.mrpc.ctrader.CloseResult;
@@ -11,6 +13,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** The service refused the call, or could not be reached. It can be sent to another process: every field survives Java serialisation. */
+@JsonIncludeProperties({"code", "statusCode", "message", "clientRequestId", "operation"})
 public class ApiException extends RuntimeException {
 
     private static final long serialVersionUID = 1L;
@@ -19,7 +22,7 @@ public class ApiException extends RuntimeException {
     private final String code;
     private final Status.Code statusCode;
     private final String clientRequestId;
-    private final String connectionId;
+    private final transient String connectionId;
     private transient List<CloseResult> results = List.of();
 
     public ApiException(String code, String message, Status.Code statusCode, Throwable cause) {
@@ -50,6 +53,7 @@ public class ApiException extends RuntimeException {
     }
 
     /** The connection the trade was sent on, or the one a failed Connect asked for; null otherwise. It is not part of the message: it is a secret. */
+    @JsonIgnore
     public String getConnectionId() {
         return connectionId;
     }

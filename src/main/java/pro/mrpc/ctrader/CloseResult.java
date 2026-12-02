@@ -1,5 +1,6 @@
 package pro.mrpc.ctrader;
 
+import com.fasterxml.jackson.annotation.JsonValue;
 import pro.mrpc.ctrader.api.Command;
 import pro.mrpc.ctrader.api.CommandState;
 import pro.mrpc.ctrader.exceptions.ApiException;
@@ -22,5 +23,16 @@ public record CloseResult(String positionId, String clientRequestId, Command com
     public boolean isUnknown() {
         return error instanceof TradeOutcomeUnknownException || command != null && (command.getState() == CommandState.EXECUTION_UNKNOWN
                 || command.getState() == CommandState.COMMAND_STATE_UNSPECIFIED || command.getState() == CommandState.UNRECOGNIZED);
+    }
+
+    /** One line. Jackson writes the same: it cannot read the generated messages inside. */
+    @JsonValue
+    @Override
+    public String toString() {
+        return "CloseResult[" + "positionId=" + positionId + ", " + "clientRequestId=" + clientRequestId + ", " + "command=" + text(command) + ", " + "error=" + error + ", " + "attempted=" + attempted + "]";
+    }
+
+    private static String text(Object message) {
+        return String.valueOf(message).replaceAll("\\s+", " ").trim();
     }
 }

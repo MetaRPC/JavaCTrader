@@ -1,5 +1,6 @@
 package pro.mrpc.ctrader;
 
+import com.fasterxml.jackson.annotation.JsonValue;
 import io.grpc.Status;
 import pro.mrpc.ctrader.api.BarsReply;
 import pro.mrpc.ctrader.api.BarsRequest;
@@ -51,12 +52,12 @@ public final class CTraderService {
     private static final int REMEMBERED_LISTS = 32;
 
     /** How long "Command not found." must last before it is believed: the trade may still be on its way. Changed by tests only. */
-    Duration noRecordWait = Duration.ofSeconds(3);
+    transient Duration noRecordWait = Duration.ofSeconds(3);
     /** How long a position of a finished order is looked for. Changed by tests only. */
-    Duration positionWait = Duration.ofSeconds(5);
+    transient Duration positionWait = Duration.ofSeconds(5);
 
-    private final CTraderAccount account;
-    private final Map<Link, Symbols> symbols = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+    private final transient CTraderAccount account;
+    private final transient Map<Link, Symbols> symbols = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
         private static final long serialVersionUID = 1L;
 
         @Override
@@ -251,6 +252,7 @@ public final class CTraderService {
      * thread, close the account) after the order was sent.
      *
      * <p>Look at the position, not only at the state: COMPLETED means "processing finished", and an order can be filled in part or not at all.
+     * Only a position the broker names for this order is returned; everything else that changed is in {@link MarketResult#candidates()}.
      */
     public MarketResult marketAndWait(String symbol, String side, BigDecimal quantity, Duration timeout) {
         CTraderAccount.checkWait(timeout);
@@ -270,7 +272,7 @@ public final class CTraderService {
             }
             command = waitForResult(command, connectionId.id(), left(until));
             if (command.getState() == CommandState.REJECTED || command.getState() == CommandState.EXPIRED_BEFORE_DISPATCH) {
-                return new MarketResult(command, null, null, false, List.of(), true);
+                return new MarketResult(command, null, null, false, List.of(), false, true); // refused: never a position, whatever else is open
             }
             return findPosition(command, request, before, connectionId);
         } catch (TradeOutcomeUnknownException e) {
@@ -294,16 +296,27 @@ public final class CTraderService {
     }
 
     private MarketResult findPosition(Command command, PlaceOrderRequest request, List<Position> before, Link connectionId) {
+        // Only the broker's word makes a position "this order's". The same symbol, side and size proves nothing.
+        String named = !command.getPositionId().isEmpty() ? command.getPositionId() : command.getConfirmedPosition().getId();
         long until = System.nanoTime() + positionWait.toNanos();
         boolean read = false;
+        boolean olderChanged = false;
         while (true) {
             try {
                 List<Position> now = account.askOrders(connectionId, atLeastASecond(until)).getPositionsList();
                 read = true;
-                List<Position> found = now.stream().filter(p -> belongs(p, command, request, before)).toList();
-                if (!found.isEmpty()) {
-                    Position one = found.size() == 1 ? found.get(0) : null;
-                    return new MarketResult(command, one, one == null ? null : opened(one, request, before), one != null && same(one, before) != null, found, true);
+                olderChanged = before.stream().anyMatch(old -> old.getSymbolId().equals(request.getSymbolId()) && isGoneOrSmaller(old, now));
+                if (!named.isEmpty()) {
+                    for (Position p : now) {
+                        if (p.getId().equals(named)) {
+                            return new MarketResult(command, p, opened(p, request, before), same(p, before) != null, List.of(p), olderChanged, true);
+                        }
+                    }
+                } else {
+                    List<Position> candidates = now.stream().filter(p -> p.getSymbolId().equals(request.getSymbolId()) && isNewOrChanged(p, before)).toList();
+                    if (!candidates.isEmpty()) {
+                        return new MarketResult(command, null, null, false, candidates, olderChanged, true);
+                    }
                 }
             } catch (ApiException e) {
                 read = false;
@@ -311,11 +324,11 @@ public final class CTraderService {
                     throw unknown(command, connectionId.id(), "the search for its position was stopped", e);
                 }
                 if (!keepAsking(e)) {
-                    return new MarketResult(command, null, null, false, List.of(), false);
+                    return new MarketResult(command, null, null, false, List.of(), false, false);
                 }
             }
             if (System.nanoTime() - until >= 0) {
-                return new MarketResult(command, null, null, false, List.of(), read);
+                return new MarketResult(command, null, null, false, List.of(), olderChanged, read);
             }
             try {
                 CTraderAccount.pause(200);
@@ -323,6 +336,24 @@ public final class CTraderService {
                 throw unknown(command, connectionId.id(), "the search for its position was interrupted", interrupted);
             }
         }
+    }
+
+    private static boolean isGoneOrSmaller(Position old, List<Position> now) {
+        Position p = same(old, now);
+        if (p == null || !p.getSide().equals(old.getSide())) {
+            return true;
+        }
+        BigDecimal size = dec(p.getQuantity()), oldSize = dec(old.getQuantity());
+        return size != null && oldSize != null && size.compareTo(oldSize) < 0;
+    }
+
+    private static boolean isNewOrChanged(Position p, List<Position> before) {
+        Position old = same(p, before);
+        if (old == null || !p.getSide().equals(old.getSide())) {
+            return true;
+        }
+        BigDecimal size = dec(p.getQuantity()), oldSize = dec(old.getQuantity());
+        return size == null ? oldSize != null : oldSize == null || size.compareTo(oldSize) != 0;
     }
 
     private static Duration atLeastASecond(long until) {
@@ -334,39 +365,25 @@ public final class CTraderService {
         return before.stream().filter(old -> old.getId().equals(p.getId())).findFirst().orElse(null);
     }
 
-    private static boolean belongs(Position p, Command command, PlaceOrderRequest request, List<Position> before) {
-        if (!command.getPositionId().isEmpty()) {
-            return p.getId().equals(command.getPositionId());
-        }
-        if (!p.getSymbolId().equals(request.getSymbolId())) {
-            return false;
-        }
-        Position old = same(p, before);
-        if (old == null) {
-            return p.getSide().equals(request.getSide());
-        }
-        // On an account that merges positions the order changes an older one: bigger on its own side, smaller or turned round on the other.
-        BigDecimal size = dec(p.getQuantity()), oldSize = dec(old.getQuantity());
-        boolean grown = size != null && oldSize != null && size.compareTo(oldSize) > 0, smaller = size != null && oldSize != null && size.compareTo(oldSize) < 0;
-        boolean turned = !p.getSide().equals(old.getSide());
-        return turned || (p.getSide().equals(request.getSide()) ? grown : smaller);
-    }
-
-    /** The units this order opened. Null means "cannot tell": the size is missing, or the order went against an older position. */
+    /**
+     * The units this order opened. Null means "cannot tell": the size is missing, the order went against an older position, or there is more than
+     * was ordered, so another trade is in it.
+     */
     private static BigDecimal opened(Position p, PlaceOrderRequest request, List<Position> before) {
         BigDecimal size = dec(p.getQuantity());
         Position old = same(p, before);
         if (size == null || !p.getSide().equals(request.getSide())) {
             return null;
         }
-        if (old == null) {
-            return size;
+        BigDecimal units = size;
+        if (old != null) {
+            BigDecimal oldSize = dec(old.getQuantity());
+            if (oldSize == null || !old.getSide().equals(p.getSide()) || size.compareTo(oldSize) <= 0) {
+                return null;
+            }
+            units = size.subtract(oldSize);
         }
-        BigDecimal oldSize = dec(old.getQuantity());
-        if (oldSize == null || !old.getSide().equals(p.getSide()) || size.compareTo(oldSize) <= 0) {
-            return null;
-        }
-        return size.subtract(oldSize);
+        return units.compareTo(dec(request.getQuantity())) > 0 ? null : units;
     }
 
     // ---------------------------------------------------------------- what became of a trade
@@ -474,10 +491,8 @@ public final class CTraderService {
     private record Asked(Command last, boolean noRecord, ApiException error, boolean stopped) {
     }
 
-    private Asked ask(String operation, String clientRequestId, String connectionId, Duration timeout) {
-        if (!connectionId.isEmpty()) {
-            CTraderAccount.needConnectionId(connectionId);
-        }
+    private Asked ask(String operation, String clientRequestId, String anyId, Duration timeout) {
+        String connectionId = anyId.isEmpty() ? anyId : CTraderAccount.needConnectionId(anyId);
         long until = System.nanoTime() + timeout.toNanos();
         boolean first = true;
         long pause = 200;
@@ -573,7 +588,8 @@ public final class CTraderService {
         return new ApiException(e.getCode(), e.getMessage(), e.getStatusCode(), e, clientRequestId, connectionId);
     }
 
-    /** Without the key and the connection. */
+    /** Without the key and the connection. Jackson writes the same. */
+    @JsonValue
     @Override
     public String toString() {
         return "CTraderService[" + account + "]";
