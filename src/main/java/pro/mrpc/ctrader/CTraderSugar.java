@@ -151,12 +151,12 @@ public final class CTraderSugar {
         throw new ApiException("POSITION_NOT_FOUND", "POSITION_NOT_FOUND: " + positionId, Status.Code.NOT_FOUND, null);
     }
 
-    /** Closes a part of a position (all of it when {@code units} is null). */
+    /** Closes a part of a position. Null is refused: "size not known" must never mean "all of it". Use {@link #close(String)} for all of it. */
     public Command close(String positionId, BigDecimal units) {
-        if (units == null) {
-            return close(positionId);
-        }
         CTraderAccount.needId(positionId, "position");
+        if (units == null) {
+            throw new IllegalArgumentException("units is null. Use close(positionId) to close all of it.");
+        }
         CTraderService.needPositive(units, "units");
         return service.getAccount().positionClose(ClosePositionRequest.newBuilder().setPositionId(positionId).setQuantity(dec(units)).build());
     }

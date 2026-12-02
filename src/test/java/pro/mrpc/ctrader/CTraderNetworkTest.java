@@ -165,6 +165,32 @@ class CTraderNetworkTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"RST 2", "RST 7", "RST 11", "RST 12", "GOAWAY 11", "GOAWAY 12", "cut", "page 307", "page 401", "page 403", "page 404", "page 429", "page 502", "403 as grpc",
+            "no status", "no trailers", "ok without an answer"})
+    void aConnectWithAMadeUpStatusMayBeOpen(String what) throws Exception {
+        try (Raw raw = new Raw(act(what)); CTraderAccount a = raw.account()) {
+            ApiException e = assertThrows(ApiException.class, () -> a.connect("A", "g"));
+            assertEquals(java.util.List.of(e.getConnectionId()), a.getConnectionIds());
+            assertEquals(e.getConnectionId(), assertThrows(ApiException.class, () -> a.connect("A", "g")).getConnectionId(), "the same id again");
+            assertEquals(2, raw.requests.get());
+            assertEquals(java.util.List.of(e.getConnectionId()), a.disconnectAll(), "not reported as closed");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"RST 11", "RST 12", "page 401", "page 403", "page 404", "page 429", "403 as grpc", "no status"})
+    void aQuestionWithAMadeUpStatusIsAskedAgainAndIsNoRefusal(String what) throws Exception {
+        try (Raw raw = new Raw(act(what)); CTraderAccount a = raw.account()) {
+            CTraderService s = new CTraderService(a);
+            TradeOutcomeUnknownException lost = assertThrows(TradeOutcomeUnknownException.class, () -> trade(a));
+            assertSame(lost, assertThrows(TradeOutcomeUnknownException.class, () -> s.resolveOutcome(lost, Duration.ofMillis(1500))));
+            assertTrue(raw.requests.get() >= 3, "asked " + (raw.requests.get() - 1) + " times");
+            Command submitted = Command.newBuilder().setOperation("OrderSend").setClientRequestId("request-2").setState(CommandState.SUBMITTED).build();
+            assertEquals(CommandState.SUBMITTED, s.waitForResult(submitted, Duration.ofMillis(300)).getState());
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"3", "5", "6", "7", "8", "9", "12", "16"})
     void aRefusalOfTheServiceIsARefusal(String status) throws Exception {
         try (Raw raw = new Raw(ctx -> ctx.writeAndFlush(new DefaultHttp2HeadersFrame(headers("200", "content-type", "application/grpc", "grpc-status", status,

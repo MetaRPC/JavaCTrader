@@ -42,4 +42,8 @@ Show the list and let the user choose. The list can be empty.
 - `account.getConnectionIds()` lists every connection that is still open. Connecting again does not close the earlier one.
 - `account.connectByToken()` checks the connection with that id and opens no new one.
 
-Treat the grant, the connection id and the API key as secrets.
+Treat the grant, the connection id and the API key as secrets. Printing an account, service, sugar, stream, sign-in or error never shows them in full. These do show them, so keep them out of logs:
+
+- the generated messages (`AuthenticationRequest`, `AuthenticationReply`, `ConnectionData`)
+- JSON libraries that write every field of an object, and exceptions you serialise (`getConnectionId()` travels along)
+- `FINE` logging of `io.grpc`, and the JDK option `jdk.httpclient.HttpClient.log`: both print request headers

@@ -67,7 +67,7 @@ public final class SignIn {
     /** Closes every connection this program opened: each one costs money until then. */
     public static void disconnect(CTraderAccount account) {
         for (String id : account.disconnectAll()) {
-            System.out.println("WARNING: connection " + id + " may still be open and cost money. Keep this id private and disconnect it later.");
+            Stop.warn("connection " + id + " may still be open and cost money. Keep this id private and disconnect it later.");
         }
     }
 

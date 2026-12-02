@@ -34,11 +34,16 @@ final class ServerAnswer implements ClientInterceptor {
         }));
     }
 
-    /** True when the service itself answered that it did not do it. Everything else leaves the outcome open. */
-    boolean isRefusal(Status status) {
+    /** True when the status came from the service, not from the network or from the library. */
+    boolean fromService(Status status) {
         String detail = status.getDescription() == null ? "" : status.getDescription();
         // Trailers without a gRPC status, and an answer the library refused to read: the status in hand is the library's.
-        if (!trailers || detail.contains("missing GRPC status") || detail.startsWith("gRPC message exceeds maximum size")) {
+        return trailers && !detail.contains("missing GRPC status") && !detail.startsWith("gRPC message exceeds maximum size");
+    }
+
+    /** True when the service itself answered that it did not do it. Everything else leaves the outcome open. */
+    boolean isRefusal(Status status) {
+        if (!fromService(status)) {
             return false;
         }
         switch (status.getCode()) {

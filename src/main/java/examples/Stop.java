@@ -62,6 +62,14 @@ public final class Stop extends RuntimeException {
         Thread.interrupted();
     }
 
+    /** Prints a warning. When the output is gone (a closed pipe, as in "program | head"), it goes to the error output too. */
+    public static void warn(String text) {
+        System.out.println("WARNING: " + text);
+        if (System.out.checkError()) {
+            System.err.println("WARNING: " + text);
+        }
+    }
+
     static void waitingForInput(boolean waiting) {
         waitingForInput = waiting;
     }

@@ -55,7 +55,8 @@ class CTraderRulesTest {
         final Deque<Status> connectFailures = new ArrayDeque<>();
         final Deque<Status> positionFailures = new ArrayDeque<>();
         final AtomicInteger failSummary = new AtomicInteger();
-        volatile Runnable onSymbols = () -> { }, onPositions = () -> { }, onSummary = () -> { }, onTrade = () -> { };
+        volatile Runnable onSymbols = () -> { }, onPositions = () -> { }, onSummary = () -> { }, onTrade = () -> { }, onConnect = () -> { };
+        volatile java.util.function.Consumer<String> onDisconnect = id -> { };
         final Map<String, Status> disconnectFailures = new HashMap<>();
         volatile PlaceOrderRequest order;
         volatile HistoryRequest history;
@@ -80,6 +81,7 @@ class CTraderRulesTest {
                         @Override
                         public void connect(ConnectRequest r, StreamObserver<ConnectionReply> o) {
                             connects.add(header(ID));
+                            onConnect.run();
                             if (!connectFailures.isEmpty()) {
                                 Status s = connectFailures.poll();
                                 if (s.getCode() == Status.Code.UNAVAILABLE) {
@@ -93,8 +95,14 @@ class CTraderRulesTest {
                         }
 
                         @Override
+                        public void connectByToken(Empty r, StreamObserver<ConnectionReply> o) {
+                            answer(o, ConnectionReply.newBuilder().setData(ConnectionData.newBuilder().setId(header(ID)).setAccountId(accountOf.get(header(ID)))).build());
+                        }
+
+                        @Override
                         public void disconnect(Empty r, StreamObserver<Empty> o) {
                             disconnects.add(header(ID));
+                            onDisconnect.accept(header(ID));
                             if (disconnectFailures.containsKey(header(ID))) {
                                 o.onError(disconnectFailures.get(header(ID)).asRuntimeException());
                             } else if (accountOf.remove(header(ID)) == null) {
@@ -442,9 +450,12 @@ class CTraderRulesTest {
         script.tradeAnswers.add(state(CommandState.SUBMITTED));
         Command sent = sugar.buyMarket("EURUSD", d("1"));
         script.commandAnswers.add(Status.UNAUTHENTICATED.withDescription("API_KEY_INVALID: no"));
-        ApiException e = assertThrows(ApiException.class, () -> service.waitForResult(sent));
-        assertEquals("API_KEY_INVALID", e.getCode());
-        assertEquals(sent.getClientRequestId(), e.getClientRequestId());
+        for (org.junit.jupiter.api.function.Executable question : List.<org.junit.jupiter.api.function.Executable>of(() -> service.waitForResult(sent), () -> service.resolveOutcome(sent),
+                () -> service.waitForResult("OrderSend", sent.getClientRequestId(), Duration.ofSeconds(5)))) {
+            TradeOutcomeUnknownException e = lost(question); // the question was refused, not the order
+            assertEquals("API_KEY_INVALID", ((ApiException) e.getCause()).getCode());
+            assertEquals(sent.getClientRequestId(), e.getClientRequestId());
+        }
         script.commandAnswers.clear();
         script.commandAnswers.add(Status.UNAVAILABLE);
         assertEquals(CommandState.SUBMITTED, service.waitForResult(sent, Duration.ofMillis(300)).getState());
@@ -1013,15 +1024,156 @@ class CTraderRulesTest {
         script.accountOf.remove(gone);
         script.disconnectFailures.put(failing, Status.UNAVAILABLE);
         assertEquals(List.of(failing), account.disconnectAll());
-        assertEquals(List.of(gone, failing, good), script.disconnects);
+        assertEquals(new java.util.HashSet<>(List.of(gone, failing, good)), new java.util.HashSet<>(script.disconnects));
         assertEquals(List.of(failing), account.getConnectionIds());
         script.disconnectFailures.clear();
         assertEquals(List.of(), account.disconnectAll());
     }
 
     @Test
+    void oneDisconnectThatHangsDoesNotUseUpTheTimeOfTheOthers() {
+        account.connect("A", "g");
+        String hanging = account.getId();
+        account.connect("B", "g");
+        script.onDisconnect = id -> {
+            if (id.equals(hanging)) {
+                CTraderAccount.pause(3000);
+            }
+        };
+        java.util.concurrent.FutureTask<List<String>> all = new java.util.concurrent.FutureTask<>(account::disconnectAll);
+        new Thread(all).start();
+        CTraderAccount.pause(1000);
+        assertEquals(List.of(hanging), account.getConnectionIds(), "the other one is closed already");
+        assertFalse(all.isDone());
+    }
+
+    @Test
+    void disconnectAllClosesAConnectThatIsUnderWay() throws Exception {
+        java.util.concurrent.CountDownLatch arrived = new java.util.concurrent.CountDownLatch(1);
+        script.onConnect = () -> {
+            arrived.countDown();
+            CTraderAccount.pause(700);
+        };
+        Thread connecting = new Thread(() -> account.connect("A", "g"));
+        connecting.start();
+        arrived.await();
+        assertEquals(List.of(), account.disconnectAll());
+        connecting.join();
+        assertEquals(0, script.accountOf.size(), "nothing is open");
+        assertEquals(List.of(), account.getConnectionIds());
+    }
+
+    @Test
+    void aConnectionOfAnEarlierRunIsClosedToo() throws Exception {
+        String mine = "11111111-2222-3333-4444-555555555555";
+        for (String how : List.of("connectByToken", "read", "trade", "nothing")) {
+            script.disconnects.clear();
+            script.accountOf.put(mine, "A"); // opened by an earlier run
+            try (CTraderAccount a = openWithId(mine)) {
+                switch (how) {
+                    case "connectByToken" -> a.connectByToken();
+                    case "read" -> a.accountSummary();
+                    case "trade" -> a.positionClose(ClosePositionRequest.newBuilder().setPositionId("p1").build());
+                    default -> { }
+                }
+                assertEquals(List.of(), a.disconnectAll());
+                assertEquals(how.equals("nothing") ? List.of() : List.of(mine), script.disconnects, how);
+            }
+        }
+    }
+
+    @Test
+    void connectByTokenAndThenConnectToTheSameAccountBreaksNothing() throws Exception {
+        String mine = "11111111-2222-3333-4444-555555555555";
+        script.accountOf.put(mine, "A");
+        script.stream = o -> {
+            o.onNext(event());
+            o.onCompleted();
+            return true;
+        };
+        try (CTraderAccount a = openWithId(mine); EventStream events = a.onAccount()) {
+            events.next();
+            a.connectByToken();
+            script.tradeAnswers.add(Status.UNAVAILABLE);
+            TradeOutcomeUnknownException e = lost(() -> a.positionClose(ClosePositionRequest.newBuilder().setPositionId("p1").build()));
+            a.connect("A", "g");
+            script.commandAnswers.add(state(CommandState.COMPLETED));
+            assertEquals(CommandState.COMPLETED, new CTraderService(a).resolveOutcome(e).getState());
+            events.next(); // subscribed again, still the same connection
+        }
+    }
+
+    @Test
+    void whileAConnectToAnotherAccountIsUnderWayOrLostNothingIsSent() throws Exception {
+        for (boolean answerLost : new boolean[] {false, true}) {
+            for (boolean disconnectFirst : new boolean[] {true, false}) {
+                script.trades.clear();
+                script.onConnect = () -> { };
+                try (CTraderAccount a = openWithId("11111111-2222-3333-4444-555555555555")) {
+                    CTraderService s = new CTraderService(a);
+                    a.connect("A", "g");
+                    if (disconnectFirst) {
+                        a.disconnect();
+                    }
+                    List<String> codes = Collections.synchronizedList(new ArrayList<>());
+                    script.onConnect = () -> {
+                        script.accountOf.put("11111111-2222-3333-4444-555555555555", "B"); // the service has switched, the answer is still on its way
+                        codes.add(assertThrows(ApiException.class, () -> s.order("EURUSD", "buy", d("1"))).getCode());
+                        codes.add(assertThrows(ApiException.class, () -> a.positionClose(ClosePositionRequest.newBuilder().setPositionId("p1").build())).getCode());
+                    };
+                    if (answerLost) {
+                        script.connectFailures.add(Status.UNAVAILABLE);
+                        assertThrows(ApiException.class, () -> a.connect("B", "g"));
+                        codes.add(assertThrows(ApiException.class, () -> s.order("EURUSD", "buy", d("1"))).getCode());
+                        codes.add(assertThrows(ApiException.class, a::accountSummary).getCode());
+                    } else {
+                        a.connect("B", "g");
+                    }
+                    assertEquals(Collections.nCopies(answerLost ? 4 : 2, "CONNECTION_CHANGED"), codes);
+                    assertEquals(List.of(), script.trades);
+                    script.onConnect = () -> { };
+                    a.connect("B", "g");
+                    s.order("EURUSD", "buy", d("1"));
+                    assertEquals("41", script.order.getSymbolId());
+                    assertEquals(List.of(), a.disconnectAll());
+                }
+            }
+        }
+    }
+
+    @Test
+    void aStopDuringTheReadBeforeTheBuySendsNothing() {
+        account.connect("A", "g");
+        Thread me = Thread.currentThread();
+        script.onPositions = () -> {
+            me.interrupt();
+            CTraderAccount.pause(300);
+        };
+        ApiException e = assertThrows(ApiException.class, () -> sugar.buyMarketAndWait("EURUSD", d("1")));
+        assertTrue(Thread.interrupted());
+        assertFalse(e instanceof TradeOutcomeUnknownException);
+        script.onPositions = me::interrupt; // also when the read still succeeds
+        assertThrows(ApiException.class, () -> sugar.buyMarketAndWait("EURUSD", d("1")));
+        assertTrue(Thread.interrupted());
+        assertEquals(0, script.trades.size());
+    }
+
+    @Test
+    void aConnectionIdThatCannotBeSentIsRefused() {
+        Command c = Command.newBuilder().setState(CommandState.SUBMITTED).setOperation("OrderSend").setClientRequestId("request-1").build();
+        for (String bad : List.of("11111111-2222-3333-4444-555555555555\n", "11111111-2222-3333-4444-555555555555\r", "a b", "\u00fc")) {
+            assertThrows(IllegalArgumentException.class, () -> service.waitForResult(c, bad, Duration.ofSeconds(1)));
+            assertThrows(IllegalArgumentException.class, () -> service.waitForResult("OrderSend", "request-1", bad, Duration.ofSeconds(1)));
+            assertThrows(IllegalArgumentException.class, () -> account.getCommand("OrderSend", "request-1", bad));
+            assertThrows(IllegalArgumentException.class, () -> account.disconnect(bad));
+        }
+        assertEquals(0, script.asked.size());
+    }
+
+    @Test
     void disconnectWorksOnAnInterruptedThreadAndInACancelledContext() {
         account.connect("A", "g");
+        script.onDisconnect = id -> CTraderAccount.pause(200); // slow enough that an interrupt is always noticed
         Thread.currentThread().interrupt();
         account.disconnect();
         assertTrue(Thread.interrupted(), "the interrupt stays visible");
@@ -1160,6 +1312,34 @@ class CTraderRulesTest {
             assertEquals("100", events.next().getAccount().getAccountNumber());
             assertEquals("heartbeat", events.next().getKind());
             assertEquals(5 * 98, events.getSkipped());
+        }
+    }
+
+    @Test
+    void everyPriceOfABatchIsTheNewestWhenItIsHandedOut() {
+        StreamObserver<StreamEvent>[] source = observers();
+        try (EventStream events = new EventStream("test", o -> source[0] = o, QUIET)) {
+            Thread late = new Thread(() -> {
+                while (source[0] == null) {
+                    Thread.onSpinWait();
+                }
+                for (int symbol = 1; symbol <= 6; symbol++) {
+                    source[0].onNext(quote("s" + symbol, "0", 1));
+                }
+            });
+            late.start();
+            events.hasNext();
+            assertDoesNotThrow(() -> late.join());
+            for (int round = 1; round <= 6; round++) {
+                for (int symbol = 1; symbol <= 6; symbol++) {
+                    if (round > 1) {
+                        source[0].onNext(quote("s" + symbol, "" + round, round)); // newer prices come in between two reads
+                    }
+                }
+                Quote q = events.next().getQuote();
+                assertEquals("s" + round, q.getSymbolId(), "no symbol is starved");
+                assertEquals(round == 1 ? "0" : "" + round, q.getBid().getValue());
+            }
         }
     }
 

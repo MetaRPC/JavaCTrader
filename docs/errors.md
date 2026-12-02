@@ -49,7 +49,7 @@ Exceptions can be sent to another process (Java serialisation): every field surv
 | `SYMBOL_NOT_FOUND` | no such symbol on this account | check the name |
 | `SYMBOL_AMBIGUOUS` | several symbols differ only in upper and lower case | write it exactly, or use `symbolById` |
 | `AMBIGUOUS_REQUEST_ID` | you used one request id on several connections | say which: `waitForResult(command, connectionId, timeout)` |
-| `CONNECTION_CHANGED` | the connection this started on was closed or belongs to another account now | nothing was sent; start again |
+| `CONNECTION_CHANGED` | the connection this started on was closed, or belongs to another account now, or may belong to it after a `connect` without an answer | nothing was sent; connect again |
 | `CANCELLED` | you interrupted the thread or closed the account | nothing was sent, or see `getResults()` |
 | `POSITION_NOT_FOUND` | this position is not open | nothing was sent |
 | `QUANTITY_NOT_AVAILABLE` | the broker did not give the size of the position | close it with a quantity |

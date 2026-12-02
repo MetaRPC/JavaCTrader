@@ -61,7 +61,7 @@ public final class TradingExample {
             buyProtectClose(symbol, units);
         } finally {
             if (maybeOpen) {
-                System.out.println("WARNING: " + (positionId == null ? "a position may be open" : "position " + positionId + " may still be open") + ". Check your account.");
+                Stop.warn((positionId == null ? "a position may be open" : "position " + positionId + " may still be open") + ". Check your account.");
             }
         }
     }
@@ -140,7 +140,7 @@ public final class TradingExample {
         Stop.finishTheJob();
         Command close = null;
         try {
-            close = sugar.close(positionId, units);
+            close = units == null ? sugar.close(positionId) : sugar.close(positionId, units); // null only after a lost buy: then all of it is ours
             close = service.waitForResult(close);
         } catch (TradeOutcomeUnknownException lost) {
             Stop.finishTheJob();

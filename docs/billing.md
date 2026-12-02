@@ -19,7 +19,7 @@ try (CTraderAccount account = new CTraderAccount("your_mrpc_api_key")) {
 }
 ```
 
-`disconnectAll()` tries every connection, goes on after an error, and returns the ids that may still be open. It works within ten seconds per connection, also when the thread is interrupted.
+`disconnectAll()` closes every connection at the same time and returns the ids that may still be open. It works within about ten seconds (twenty when a `connect` is under way), also when the thread is interrupted. It includes a connection that an earlier run opened, once you used it under the GUID you gave to the constructor. So do not call it in a program that only watches the connection of another program.
 
 ## Ctrl+C, SIGTERM and kill
 

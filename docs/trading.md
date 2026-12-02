@@ -63,7 +63,7 @@ There an order does not open a position of its own. It makes an older one bigger
 | `existedBefore()` | it holds older units too |
 | `opened()` | units this order added. `null` = cannot tell, for example when the order went against the older position |
 
-`close(positionId)` closes all of it, the older units too. Use `close(positionId, opened)`.
+`close(positionId)` closes all of it, the older units too. Use `close(positionId, opened)`. When `opened()` is `null`, stop and check the account: `close(positionId, null)` is refused.
 
 ## Stopping
 
@@ -91,7 +91,7 @@ try {
 }
 ```
 
-`resolveOutcome` asks on the connection the trade was sent on, also when you connected again meanwhile. If it cannot reach the service it throws the same exception again, so you keep `getOperation()`, `getClientRequestId()` and `getConnectionId()`.
+`resolveOutcome` asks on the connection the trade was sent on, also when you connected again meanwhile. If it cannot reach the service, or the service refuses the question, it throws the same exception again (a refused question is not a refused order), so you keep `getOperation()`, `getClientRequestId()` and `getConnectionId()`.
 
 ## Close
 

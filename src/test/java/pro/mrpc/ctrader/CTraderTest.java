@@ -600,7 +600,8 @@ class CTraderTest {
         sugar.close("p1");
         assertEquals("p1", state.lastClose.getPositionId());
         assertEquals("1000.50", state.lastClose.getQuantity().getValue());
-        sugar.close("p2", null);
+        assertThrows(IllegalArgumentException.class, () -> sugar.close("p2", null), "an unknown size must not mean all of it");
+        sugar.close("p2");
         assertEquals("2000", state.lastClose.getQuantity().getValue());
         assertEquals("POSITION_NOT_FOUND", assertThrows(ApiException.class, () -> sugar.close("p3")).getCode());
         assertEquals(2, state.tradeCalls.get());

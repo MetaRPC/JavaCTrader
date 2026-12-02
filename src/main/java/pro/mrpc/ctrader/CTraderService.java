@@ -408,12 +408,16 @@ public final class CTraderService {
             throw unknown(last, connectionId, "the wait for its result was stopped", asked.error);
         }
         if (asked.last == null && asked.error != null && !keepAsking(asked.error)) {
-            throw about(asked.error, command.getClientRequestId(), connectionId);
+            // The question was refused, not the trade.
+            throw unknown(last, connectionId, "asking about it was refused (" + asked.error.getCode() + ")", asked.error);
         }
         return last;
     }
 
-    /** The same for an operation (for example OrderSend) and its request id. Throws when the service gave no state at all in that time. */
+    /**
+     * The same for an operation (for example OrderSend) and its request id. Throws {@link TradeOutcomeUnknownException} when the service gave no
+     * state at all in that time, and NOT_FOUND when it has no record, which does not prove that nothing happened.
+     */
     public Command waitForResult(String operation, String clientRequestId, Duration timeout) {
         return waitForResult(operation, clientRequestId, account.connectionOf(operation, clientRequestId, null), timeout);
     }
@@ -424,8 +428,11 @@ public final class CTraderService {
         if (asked.stopped) {
             throw new TradeOutcomeUnknownException(operation, clientRequestId, connectionId, "the wait for its result was stopped", asked.error, asked.last);
         }
-        if (asked.last == null) {
+        if (asked.noRecord) {
             throw about(asked.error, clientRequestId, connectionId);
+        }
+        if (asked.last == null) {
+            throw new TradeOutcomeUnknownException(operation, clientRequestId, connectionId, "asking about it got no answer (" + asked.error.getCode() + ")", asked.error, null);
         }
         return asked.last;
     }
@@ -468,6 +475,9 @@ public final class CTraderService {
     }
 
     private Asked ask(String operation, String clientRequestId, String connectionId, Duration timeout) {
+        if (!connectionId.isEmpty()) {
+            CTraderAccount.needConnectionId(connectionId);
+        }
         long until = System.nanoTime() + timeout.toNanos();
         boolean first = true;
         long pause = 200;
