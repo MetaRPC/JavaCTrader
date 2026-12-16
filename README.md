@@ -10,6 +10,8 @@ Read accounts, stream prices and trade on CTrader from any Java app. You talk to
 
 **Before you connect.** [Estimate the cost](https://mrpc.pro/tools/terminal-cost?lang=en&utm_source=github&utm_medium=referral&utm_campaign=provider_sdk_setup&utm_content=javactrader_en). Select **cTrader / TradeLocker**, set the number of connected accounts and enter zero copiers for an API-only estimate. [Check the public cTrader REST contract](https://mrpc.pro/openapi/ct.json) or [run the Postman and Bruno checks](https://github.com/MetaRPC/MetaRPC/tree/main/api-clients). These checks need no broker credentials. The SDK below uses gRPC.
 
+In VS Code, use the [read-only Java snippet](https://github.com/MetaRPC/MetaRPC/tree/main/editor) `mrpc-ctrader` to check a connected demo terminal. It prints only the HTTP status.
+
 <details>
 <summary>Cost calculator in 16 languages</summary>
 
